@@ -1,13 +1,25 @@
 import streamlit as st
-import cv2
-import pytesseract
 import pandas as pd
-import numpy as np
-import re
 import io
 import zipfile
 import os
 import base64
+
+from extractor import (
+    IMAGE_EXTS,
+    classify_file,
+    group_files_by_color,
+    is_overview_filename,
+    is_valid_spectra_image,
+    is_valid_overview_image,
+    is_valid_fmd_image,
+    extract_data_from_image,
+    extract_overview,
+    extract_overview_table,
+    merge_overview_pages,
+    build_color_workbooks,
+    make_zip,
+)
 
 # --- Session State Management ---
 if "batches" not in st.session_state:
@@ -19,12 +31,18 @@ if "batch_counter" not in st.session_state:
 if "is_processed" not in st.session_state:
     st.session_state.is_processed = False
 if "excel_data" not in st.session_state:
-    st.session_state.excel_data = None
+    st.session_state.excel_data = None      # legacy combined workbook (spectra only)
+if "zip_data" not in st.session_state:
+    st.session_state.zip_data = None        # one workbook per color
+if "run_summary" not in st.session_state:
+    st.session_state.run_summary = None
 
 def reset_processing_state():
-    """Clears the generated Excel file if the queue is modified."""
+    """Clears the generated output files if the queue or options are modified."""
     st.session_state.is_processed = False
     st.session_state.excel_data = None
+    st.session_state.zip_data = None
+    st.session_state.run_summary = None
 
 def get_base64_of_bin_file(filename):
     """Loads a file into base64 for CSS injection."""
@@ -33,109 +51,33 @@ def get_base64_of_bin_file(filename):
             return base64.b64encode(f.read()).decode()
     return None
 
-def is_overview_filename(filename):
-    """Checks if a filename follows the '<Color> Overview.<ext>' pattern."""
-    name_without_ext = filename.rsplit('.', 1)[0]
-    parts = name_without_ext.split(' ', 1)
-    return len(parts) >= 2 and parts[1].strip().lower() == 'overview'
-
-def is_valid_spectra_image(image_bytes):
-    """Screens a material screenshot during upload for WL and % headers."""
-    file_bytes = np.asarray(bytearray(image_bytes), dtype=np.uint8)
-    img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-    if img is None:
+def is_valid_fmd_workbook(file_bytes):
+    """Screens an FMD upload: it must be a readable .xlsx workbook."""
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True)
+        ok = len(wb.worksheets) > 0
+        wb.close()
+        return ok
+    except Exception:
         return False
 
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    height, width = gray.shape
-    left_panel = gray[:, :int(width * 0.10)]
-    
-    left_panel = cv2.resize(left_panel, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    _, left_panel = cv2.threshold(left_panel, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-
-    text = pytesseract.image_to_string(left_panel, config=r'--oem 3 --psm 6')
-    return 'WL' in text.upper() and '%' in text
-
-def find_overview_table_crop(img):
-    """
-    Uses 'Trial Name' as the top-left origin, finds the thin horizontal black
-    bounding-box line below the table, and bounds the right side past 'MI-(1,4)'.
-    Returns the grayscale crop of the table region, or None if not found.
-    """
-    h, w = img.shape[:2]
-    search_x0 = int(w * 0.15)
-    search_y0 = int(h * 0.25)
-    search_x1 = int(w * 0.85)
-    search_y1 = int(h * 0.82)
-
-    roi = img[search_y0:search_y1, search_x0:search_x1]
-    roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    # Strip pastel row highlights (e.g. green selection row) while keeping text dark
-    _, roi_clean = cv2.threshold(roi_gray, 200, 255, cv2.THRESH_BINARY)
-
-    scale = 2
-    roi_up = cv2.resize(roi_clean, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    data = pytesseract.image_to_data(roi_up, config=r'--oem 3 --psm 6', output_type=pytesseract.Output.DICT)
-
-    origin_x = None
-    origin_y = None
-    right_x = None
-
-    n_boxes = len(data['text'])
-    for i in range(n_boxes):
-        word = data['text'][i].strip()
-        if not word:
-            continue
-        wx = data['left'][i] // scale + search_x0
-        wy = data['top'][i] // scale + search_y0
-        ww = data['width'][i] // scale
-
-        if word.upper() == 'TRIAL':
-            origin_x = max(search_x0, wx - 10)
-            origin_y = max(search_y0, wy - 8)
-
-        if 'MI-(1,4)' in word.upper() or re.search(r'MI-\(1,\d+\)', word.upper()):
-            candidate_right = min(w - 10, wx + ww + 30)
-            if right_x is None or candidate_right > right_x:
-                right_x = candidate_right
-
-    if origin_x is None or origin_y is None:
-        return None
-
-    if right_x is None or right_x <= origin_x + 250:
-        right_x = min(w - 10, origin_x + int(w * 0.42))
-
-    full_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    bottom_y = None
-    scan_width = right_x - origin_x
-    for y in range(origin_y + 35, min(h - 10, int(h * 0.85))):
-        dark_pixels = np.sum(full_gray[y, origin_x:right_x] < 185)
-        if dark_pixels > scan_width * 0.75:
-            bottom_y = y
-            break
-
-    if bottom_y is None:
-        bottom_y = min(h - 10, int(h * 0.74))
-
-    crop = full_gray[origin_y:bottom_y, origin_x:right_x]
-    if crop.size == 0:
-        return None
-
-    return crop
-
-def is_valid_overview_image(image_bytes):
-    """Screens an Overview screenshot during upload by locating the Trial Name table."""
-    file_bytes = np.asarray(bytearray(image_bytes), dtype=np.uint8)
-    img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-    if img is None:
+def screen_uploaded_file(filename, file_bytes):
+    """Routes validation based on whether it is an FMD (workbook or picture of the table),
+    an Overview or a Material screenshot."""
+    kind = classify_file(filename)
+    if kind == 'fmd':
+        if filename.lower().endswith(IMAGE_EXTS):
+            return is_valid_fmd_image(file_bytes)
+        return is_valid_fmd_workbook(file_bytes)
+    if not filename.lower().endswith(IMAGE_EXTS):
         return False
-    return find_overview_table_crop(img) is not None
+    if kind == 'overview':
+        return is_valid_overview_image(file_bytes)
+    return is_valid_spectra_image(file_bytes)
 
-def screen_uploaded_image(filename, img_bytes):
-    """Routes image validation based on whether it is an Overview or Material screenshot."""
-    if is_overview_filename(filename):
-        return is_valid_overview_image(img_bytes)
-    return is_valid_spectra_image(img_bytes)
+# Backward compatible name
+screen_uploaded_image = screen_uploaded_file
 
 def handle_upload():
     """Callback to process, screen, and queue files immediately when uploaded."""
@@ -155,24 +97,24 @@ def handle_upload():
                     for zip_info in zip_ref.infolist():
                         if zip_info.is_dir() or zip_info.filename.startswith('__MACOSX') or os.path.basename(zip_info.filename).startswith('.'):
                             continue
-                        if zip_info.filename.lower().endswith(('.png', '.jpg', '.jpeg')):
+                        if zip_info.filename.lower().endswith(IMAGE_EXTS + ('.xlsx',)):
                             base_name = os.path.basename(zip_info.filename)
-                            img_bytes = zip_ref.read(zip_info.filename)
-                            if screen_uploaded_image(base_name, img_bytes):
+                            file_bytes = zip_ref.read(zip_info.filename)
+                            if screen_uploaded_file(base_name, file_bytes):
                                 current_batch.append({
                                     'name': base_name,
-                                    'bytes': img_bytes
+                                    'bytes': file_bytes
                                 })
                             else:
                                 skipped_count += 1
             except Exception as e:
                 st.error(f"Failed to read ZIP file {f.name}: {e}")
         else:
-            img_bytes = f.getvalue()
-            if screen_uploaded_image(f.name, img_bytes):
+            file_bytes = f.getvalue()
+            if screen_uploaded_file(f.name, file_bytes):
                 current_batch.append({
                     'name': f.name,
-                    'bytes': img_bytes
+                    'bytes': file_bytes
                 })
             else:
                 skipped_count += 1
@@ -201,254 +143,6 @@ def clear_all_uploads():
     st.session_state.batches.clear()
     st.session_state.batch_counter = 1
     reset_processing_state()
-
-def extract_data_from_image(image_bytes, start_wl, end_wl, interval):
-    """Decodes material screenshot and extracts the WL vs %R/%T table."""
-    file_bytes = np.asarray(bytearray(image_bytes), dtype=np.uint8)
-    img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-    if img is None:
-        return pd.DataFrame(), False
-
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    height, width = gray.shape
-    left_panel = gray[:, :int(width * 0.10)] 
-    
-    left_panel = cv2.resize(left_panel, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    _, left_panel = cv2.threshold(left_panel, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-
-    text = pytesseract.image_to_string(left_panel, config=r'--oem 3 --psm 6')
-    if 'WL' not in text.upper() or '%' not in text:
-        return pd.DataFrame(), False
-    
-    expected_wls = list(range(start_wl, end_wl + 1, interval))
-    data_dict = {wl: None for wl in expected_wls}
-    
-    for line in text.split('\n'):
-        match = re.search(r'(\d{3,4})\s*[^\d]*(\d+[\.,]\d+|\d+)', line.strip())
-        if match:
-            wl = int(match.group(1))
-            raw_val = match.group(2).replace(',', '.')
-            val = float(raw_val)
-            if val > 100:
-                val = val / 100
-            if wl in data_dict:
-                data_dict[wl] = val
-                
-    df = pd.DataFrame([{'WL (nm)': k, 'Value': v} for k, v in data_dict.items() if v is not None])
-    return df, True
-
-def _parse_float(s):
-    try:
-        return float(s.replace(',', '.'))
-    except ValueError:
-        return None
-
-def _format_delta_metric(raw_str):
-    """Formats signed directional delta metrics like '0.10 L', '-0.89 G', or plain float '0.01'."""
-    s = raw_str.strip()
-    m = re.match(r'^([+-]?\d+\.\d+)\s*([LRGBD])?$', s, re.IGNORECASE)
-    if m:
-        num_str, dir_ch = m.groups()
-        num_val = _parse_float(num_str)
-        if num_val is None:
-            return s
-        if dir_ch:
-            return f"{num_val:.2f} {dir_ch.upper()}"
-        return num_val
-    return s
-
-def _normalize_sub_illuminant(tokens_text):
-    """Maps OCR text of a sub-row to TL84-10, F02-10 (CWF), or LEDB2-10."""
-    u = tokens_text.upper()
-    if 'TL84' in u or '84' in u:
-        return 'TL84-10'
-    if 'F02' in u or 'CWF' in u or '02' in u:
-        return 'F02-10 (CWF)'
-    if 'LED' in u or 'B2' in u:
-        return 'LEDB2-10'
-    return tokens_text.strip()
-
-def extract_overview_table(image_bytes, color_name):
-    """
-    Extracts the Trial Name / Illuminance / DL*..DE* / MI-(1,2)..MI-(1,4) table
-    using word-level bounding boxes so columns never shift or scramble.
-    """
-    file_bytes = np.asarray(bytearray(image_bytes), dtype=np.uint8)
-    img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-    if img is None:
-        return pd.DataFrame()
-
-    crop = find_overview_table_crop(img)
-    if crop is None:
-        return pd.DataFrame()
-
-    # Clean green/pastel row backgrounds while preserving dark characters
-    _, clean_gray = cv2.threshold(crop, 200, 255, cv2.THRESH_BINARY)
-    scale = 3
-    up = cv2.resize(clean_gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    _, binary = cv2.threshold(up, 180, 255, cv2.THRESH_BINARY)
-
-    data = pytesseract.image_to_data(binary, config=r'--oem 3 --psm 6', output_type=pytesseract.Output.DICT)
-
-    words = []
-    for i in range(len(data['text'])):
-        txt = data['text'][i].strip()
-        if not txt:
-            continue
-        x0 = data['left'][i] / scale
-        y0 = data['top'][i] / scale
-        w_box = data['width'][i] / scale
-        h_box = data['height'][i] / scale
-        words.append({
-            'text': txt,
-            'x0': x0,
-            'x1': x0 + w_box,
-            'xc': x0 + w_box / 2.0,
-            'y0': y0,
-            'y1': y0 + h_box,
-            'yc': y0 + h_box / 2.0,
-        })
-
-    if not words:
-        return pd.DataFrame()
-
-    # Find header words on the top row (y near top of crop)
-    header_words = [w for w in words if w['yc'] < 35]
-    col_centers = {
-        'Trial Name': None,
-        'DL*': None,
-        'Da*': None,
-        'Db*': None,
-        'DC*': None,
-        'DH*': None,
-        'DE*': None,
-        'MI-(1,2)': None,
-        'MI-(1,3)': None,
-        'MI-(1,4)': None,
-    }
-
-    for hw in header_words:
-        hu = hw['text'].upper()
-        if hu in ('TRIAL', 'NAME'):
-            col_centers['Trial Name'] = hw['x0']
-        elif 'DL' in hu:
-            col_centers['DL*'] = hw['xc']
-        elif 'DA' in hu:
-            col_centers['Da*'] = hw['xc']
-        elif 'DB' in hu:
-            col_centers['Db*'] = hw['xc']
-        elif 'DC' in hu:
-            col_centers['DC*'] = hw['xc']
-        elif 'DH' in hu:
-            col_centers['DH*'] = hw['xc']
-        elif 'DE' in hu:
-            col_centers['DE*'] = hw['xc']
-        elif '1,2' in hu or '(1,2' in hu:
-            col_centers['MI-(1,2)'] = hw['xc']
-        elif '1,3' in hu or '(1,3' in hu:
-            col_centers['MI-(1,3)'] = hw['xc']
-        elif '1,4' in hu or '(1,4' in hu:
-            col_centers['MI-(1,4)'] = hw['xc']
-
-    # Fallback column X positions if any header word had an OCR hiccup
-    trial_left = col_centers['Trial Name'] if col_centers['Trial Name'] is not None else 5.0
-    fallback_x = {
-        'DL*': trial_left + 215,
-        'Da*': trial_left + 295,
-        'Db*': trial_left + 375,
-        'DC*': trial_left + 455,
-        'DH*': trial_left + 535,
-        'DE*': trial_left + 615,
-        'MI-(1,2)': trial_left + 685,
-        'MI-(1,3)': trial_left + 755,
-        'MI-(1,4)': trial_left + 825,
-    }
-    for k, v in fallback_x.items():
-        if col_centers[k] is None:
-            col_centers[k] = v
-
-    metric_cols = ['DL*', 'Da*', 'Db*', 'DC*', 'DH*', 'DE*', 'MI-(1,2)', 'MI-(1,3)', 'MI-(1,4)']
-
-    def assign_metric_col(xc):
-        return min(metric_cols, key=lambda c: abs(xc - col_centers[c]))
-
-    # Filter out header row words and group remaining words into visual rows by yc
-    body_words = [w for w in words if w['yc'] >= 35]
-    body_words.sort(key=lambda w: w['yc'])
-
-    visual_rows = []
-    for w in body_words:
-        placed = False
-        for r in visual_rows:
-            if abs(w['yc'] - r['yc']) <= 9.0:
-                r['words'].append(w)
-                r['yc'] = sum(item['yc'] for item in r['words']) / len(r['words'])
-                placed = True
-                break
-        if not placed:
-            visual_rows.append({'yc': w['yc'], 'words': [w]})
-
-    output_columns = [
-        'Trial Name', 'Illuminance',
-        'DL*', 'Da*', 'Db*', 'DC*', 'DH*', 'DE*',
-        'MI-(1,2)', 'MI-(1,3)', 'MI-(1,4)'
-    ]
-    parsed_rows = []
-    current_trial = None
-
-    for r in visual_rows:
-        r_words = sorted(r['words'], key=lambda w: w['x0'])
-        # Left-side words (before DL* column) are Trial Name or sub-illuminant label
-        left_cutoff = col_centers['DL*'] - 35
-        left_tokens = [w['text'] for w in r_words if w['xc'] < left_cutoff]
-        right_tokens = [w for w in r_words if w['xc'] >= left_cutoff]
-
-        if not left_tokens and not right_tokens:
-            continue
-
-        left_str = " ".join(left_tokens).strip()
-
-        # Assign right-side tokens into metric columns
-        buckets = {c: [] for c in metric_cols}
-        for rw in right_tokens:
-            col_key = assign_metric_col(rw['xc'])
-            buckets[col_key].append(rw['text'])
-
-        # Determine if this row is a primary Trial Name row (e.g. OliveDrab_XE) or illuminant sub-row
-        is_trial_row = ('_' in left_str) or (
-            color_name.lower() in left_str.lower() and not any(k in left_str.upper() for k in ['TL84', 'F02', 'CWF', 'LED'])
-        )
-
-        if is_trial_row and left_str:
-            current_trial = left_str.replace(' ', '_')
-            trial_cell = current_trial
-            illum_cell = 'D65'
-        else:
-            trial_cell = None
-            illum_cell = _normalize_sub_illuminant(left_str) if left_str else None
-
-        row_dict = {
-            'Trial Name': trial_cell,
-            'Illuminance': illum_cell,
-        }
-
-        for c in ['DL*', 'Da*', 'Db*', 'DC*', 'DH*']:
-            joined = " ".join(buckets[c]).strip()
-            row_dict[c] = _format_delta_metric(joined) if joined else None
-
-        for c in ['DE*', 'MI-(1,2)', 'MI-(1,3)', 'MI-(1,4)']:
-            joined = "".join(buckets[c]).strip()
-            m_num = re.search(r'[+-]?\d+\.\d+', joined)
-            row_dict[c] = _parse_float(m_num.group(0)) if m_num else None
-
-        # Keep row only if at least one delta/MI metric was captured
-        if any(row_dict[c] is not None for c in metric_cols):
-            parsed_rows.append([row_dict[col] for col in output_columns])
-
-    if not parsed_rows:
-        return pd.DataFrame()
-
-    return pd.DataFrame(parsed_rows, columns=output_columns)
 
 
 # --- Streamlit UI ---
@@ -553,8 +247,11 @@ st.markdown(f"""
 
 st.title("Spectra Batch Extractor")
 st.write("""
-**Instructions:** Drag and drop **folders, images, or .zip files** into the uploader below. The box will immediately capture the files and clear itself so you can upload more.
+**Instructions:** Drag and drop **folders, images, .zip files or FMD files (.xlsx or a picture of the table)** into the uploader below. The box will immediately capture the files and clear itself so you can upload more.
 """)
+st.caption("Screenshots: `<Color> <Material>.png` and `<Color> Overview.png` (or `Overview 1`, `Overview 2`, … for scrolled views). "
+           "FMD files: `<Color> <Material> [<SUPPLIER>]_FMD.xlsx` or `.png`/`.jpg` (a picture of the table, read by OCR), "
+           "e.g. `OliveDrab XE_FMD.xlsx`, `OliveDrab XE GARMIN_FMD.png`. An ALL-CAPS word after the material is the supplier.")
 
 with st.expander("⚙️ Optical Text Search Parameters (Advanced)"):
     st.write("Adjust the expected wavelength range and interval if it differs from the defaults.")
@@ -565,14 +262,22 @@ with st.expander("⚙️ Optical Text Search Parameters (Advanced)"):
         end_wl = st.number_input("End WL (nm)", value=750, step=10)
     with w_col3:
         interval_wl = st.number_input("Interval (nm)", value=10, step=5)
+    st.toggle(
+        "🌐 Look up unknown CAS numbers online (PubChem)",
+        value=True,
+        key="online_cas",
+        on_change=reset_processing_state,
+        help="FMD sheets get a 'CAS Name' column. Names come from a built-in list first; when this is on, "
+             "unknown numbers are looked up on PubChem. Only the CAS numbers themselves are sent.",
+    )
 
 # --- Upload & Queue Management Row ---
 col_upload, col_buttons = st.columns([3, 1])
 
 with col_upload:
     st.file_uploader(
-        "Upload Screenshots (Images, Folders, or ZIP files)", 
-        type=["png", "jpg", "jpeg", "zip"], 
+        "Upload Screenshots (Images, Folders, ZIP or FMD .xlsx / image files)", 
+        type=["png", "jpg", "jpeg", "zip", "xlsx"], 
         accept_multiple_files=True,
         key=f"uploader_{st.session_state.uploader_key}",
         on_change=handle_upload,
@@ -580,8 +285,8 @@ with col_upload:
     )
 
 with col_buttons:
-    st.button("↩️ Undo Last Upload", on_click=undo_last_upload, use_container_width=True)
-    st.button("🗑️ Clear All", on_click=clear_all_uploads, use_container_width=True)
+    st.button("↩️ Undo Last Upload", on_click=undo_last_upload, width="stretch")
+    st.button("🗑️ Clear All", on_click=clear_all_uploads, width="stretch")
 
 
 # --- Permanent Queued Colors Section ---
@@ -592,29 +297,26 @@ ui_groups = {}
 total_files = 0
 
 if st.session_state.batches:
+    file_batches = {}
     for batch in st.session_state.batches:
-        b_id = batch['batch_id']
-        all_files_in_instance = [f['name'] for f in batch['files']]
         total_files += len(batch['files'])
-        
         for f in batch['files']:
-            name = f['name']
-            name_without_ext = name.rsplit('.', 1)[0]
-            parts = name_without_ext.split(' ', 1)
-            
-            if len(parts) >= 2:
-                color = parts[0].strip()
-                material = parts[1].strip()
-                if color not in ui_groups:
-                    ui_groups[color] = {'relevant': set(), 'overview': None, 'instances': {}}
-                
-                if material.lower() == 'overview':
-                    ui_groups[color]['overview'] = name
-                else:
-                    ui_groups[color]['relevant'].add(name)
-                
-                if b_id not in ui_groups[color]['instances']:
-                    ui_groups[color]['instances'][b_id] = all_files_in_instance
+            file_batches.setdefault(f['name'], []).append(batch['batch_id'])
+    batch_files = {b['batch_id']: [f['name'] for f in b['files']] for b in st.session_state.batches}
+
+    for color, g in group_files_by_color(list(file_batches)).items():
+        names = list(g['materials']) + list(g['overviews']) + list(g['fmd'])
+        instances = {}
+        for n in names:
+            for b_id in file_batches[n]:
+                instances[b_id] = batch_files[b_id]
+        ui_groups[color] = {
+            'relevant': set(g['materials']),
+            'overviews': sorted(g['overviews'], key=lambda n: (g['overviews'][n], n)),
+            'fmd': sorted(g['fmd']),
+            'fmd_info': {n: (g['fmd'][n], g.get('fmd_suppliers', {}).get(n, '')) for n in g['fmd']},
+            'instances': dict(sorted(instances.items())),
+        }
 
     st.markdown('<div class="color-cards-row"></div>', unsafe_allow_html=True)
     
@@ -624,12 +326,23 @@ if st.session_state.batches:
             with cols[idx]:
                 st.markdown(f"**{color}**")
                 
-                with st.popover(f"{len(data['relevant'])} Materials"):
+                label = f"{len(data['relevant'])} Materials"
+                if data['fmd']:
+                    label += f" · {len(data['fmd'])} FMD"
+                with st.popover(label):
                     st.write(f"**Relevant '{color}' Files:**")
                     for rf in sorted(data['relevant']):
                         st.write(f"- `{rf}`")
-                    if data['overview']:
-                        st.write(f"- 📊 `{data['overview']}` *(Overview)*")
+                    for ov in data['overviews']:
+                        st.write(f"- 📊 `{ov}` *(Overview)*")
+                    for fm in data['fmd']:
+                        fm_mat, fm_sup = data['fmd_info'][fm]
+                        detail = ", ".join(x for x in [
+                            f"material {fm_mat}" if fm_mat else "",
+                            f"supplier {fm_sup}" if fm_sup else "",
+                            "image, read by OCR" if fm.lower().endswith(IMAGE_EXTS) else "",
+                        ] if x)
+                        st.write(f"- 🧾 `{fm}` *(FMD{': ' + detail if detail else ''})*")
                     
                     st.divider()
                     st.caption("📦 **Full Instance Upload History:**")
@@ -649,112 +362,88 @@ if st.session_state.batches:
     st.write("---")
     st.write(f"📁 **Total Queue Size:** {total_files} files queued across {len(st.session_state.batches)} upload event(s).")
     
-    if st.button("🚀 Process Batch Queue", use_container_width=True):
+    if st.button("🚀 Process Batch Queue", width="stretch"):
         with st.spinner("Processing queue and extracting data..."):
-            color_groups = {}
-            overview_groups = {}
-            processed_count = 0
-            skipped_count = 0
-            
             all_files = [file for batch in st.session_state.batches for file in batch['files']]
             progress_bar = st.progress(0)
-            
-            for index, file_data in enumerate(all_files):
-                filename = file_data['name']
-                name_without_ext = filename.rsplit('.', 1)[0]
-                parts = name_without_ext.split(' ', 1)
-                
-                if len(parts) < 2:
-                    skipped_count += 1
-                    continue
-                    
-                color = parts[0].strip()
-                material = parts[1].strip()
-                
-                if material.lower() == 'overview':
-                    overview_df = extract_overview_table(file_data['bytes'], color)
-                    if not overview_df.empty:
-                        overview_groups[color] = overview_df
-                        processed_count += 1
-                    else:
-                        skipped_count += 1
-                    progress_bar.progress((index + 1) / len(all_files))
-                    continue
 
-                col_name = 'Band' if material.lower() == 'band' else f'Housing ({material})'
-                
-                df, is_valid = extract_data_from_image(file_data['bytes'], start_wl, end_wl, interval_wl)
-                
-                if not is_valid or df.empty:
-                    skipped_count += 1
-                    continue
-                    
-                df = df.rename(columns={'Value': col_name})
-                
-                if color not in color_groups:
-                    color_groups[color] = []
-                color_groups[color].append(df)
-                
-                processed_count += 1
-                progress_bar.progress((index + 1) / len(all_files))
-            
+            def _progress(fraction, label):
+                progress_bar.progress(min(1.0, fraction), text=f"Processing `{label}`")
+
+            result = build_color_workbooks(
+                all_files,
+                start_wl=start_wl,
+                end_wl=end_wl,
+                interval=interval_wl,
+                online_cas=st.session_state.get("online_cas", True),
+                progress=_progress,
+            )
             progress_bar.empty()
-            
-            all_colors = sorted(set(list(color_groups.keys()) + list(overview_groups.keys())))
-            
-            if not all_colors:
-                st.error("No valid spectra data could be extracted from the queue.")
+
+            if not result.workbooks:
+                st.error("No valid spectra, overview or FMD data could be extracted from the queue.")
             else:
-                st.success(f"Successfully extracted data from {processed_count} files. Ignored {skipped_count} irrelevant files.")
-                
-                output = io.BytesIO()
-                with pd.ExcelWriter(output, engine='openpyxl') as writer:
-                    for color in all_colors:
-                        if color in color_groups:
-                            dfs = color_groups[color]
-                            merged_df = dfs[0]
-                            for df in dfs[1:]:
-                                merged_df = pd.merge(merged_df, df, on='WL (nm)', how='outer')
-                            merged_df = merged_df.sort_values('WL (nm)').reset_index(drop=True)
-                            merged_df.to_excel(writer, sheet_name=color, index=False, startrow=0, startcol=0)
-                            
-                            # Start Row 2 (startrow=1), 2 columns right of last reflectance column (1 blank column between)
-                            if color in overview_groups:
-                                overview_start_col = len(merged_df.columns) + 1
-                                overview_groups[color].to_excel(
-                                    writer,
-                                    sheet_name=color,
-                                    index=False,
-                                    startrow=1,
-                                    startcol=overview_start_col
-                                )
-                        elif color in overview_groups:
-                            overview_groups[color].to_excel(
-                                writer,
-                                sheet_name=color,
-                                index=False,
-                                startrow=1,
-                                startcol=0
-                            )
-                
-                st.session_state.excel_data = output.getvalue()
+                summary_rows = []
+                warnings = []
+                for color, cr in result.colors.items():
+                    summary_rows.append({
+                        'Color': color,
+                        'Trials': len(cr.trials),
+                        'DeltaE rows': sum(len(t['rows']) for t in cr.trials),
+                        'LAB': '✅' if cr.lab else '—',
+                        'Overview pages': cr.overview_pages,
+                        'Sheets': ", ".join(cr.sheets),
+                        'Warnings': len(cr.warnings),
+                    })
+                    warnings.extend(f"**{color}** · {w}" for w in cr.warnings)
+                st.session_state.run_summary = {
+                    'processed': result.processed,
+                    'skipped': result.skipped,
+                    'rows': summary_rows,
+                    'warnings': warnings,
+                }
+                st.session_state.zip_data = make_zip(result.workbooks)
+                st.session_state.excel_data = result.combined_xlsx
                 st.session_state.is_processed = True
 
-    # Reveal filename input and download button AFTER processing is complete
-    if st.session_state.is_processed and st.session_state.excel_data:
+    # Reveal results, filename input and download buttons AFTER processing is complete
+    if st.session_state.is_processed and st.session_state.zip_data:
+        summary = st.session_state.run_summary or {}
+        st.success(f"Successfully extracted data from {summary.get('processed', 0)} files. "
+                   f"Ignored {summary.get('skipped', 0)} irrelevant files.")
+        if summary.get('rows'):
+            st.dataframe(pd.DataFrame(summary['rows']), hide_index=True, width="stretch")
+        if summary.get('warnings'):
+            with st.expander(f"⚠️ Review {len(summary['warnings'])} warning(s)"):
+                for w in summary['warnings']:
+                    st.markdown(f"- {w}")
+
         st.write("---")
         default_filename = ", ".join(ui_groups.keys())
         
-        user_filename = st.text_input("📝 Enter a name for your compiled Excel file:", value=default_filename)
+        user_filename = st.text_input("📝 Enter a name for your compiled .zip file:", value=default_filename)
         
         final_filename = user_filename.strip()
-        if not final_filename.endswith(".xlsx"):
-            final_filename += ".xlsx"
+        for ext in (".zip", ".xlsx"):
+            if final_filename.lower().endswith(ext):
+                final_filename = final_filename[:-len(ext)]
+        final_filename = final_filename or "Spectra"
             
         st.download_button(
-            label="📥 Download Compiled Excel File",
-            data=st.session_state.excel_data,
-            file_name=final_filename,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
+            label="📥 Download Color Workbooks (.zip)",
+            data=st.session_state.zip_data,
+            file_name=f"{final_filename}.zip",
+            mime="application/zip",
+            width="stretch"
         )
+        st.caption("One `<Color>.xlsx` per color with sheets `<Color>` (spectra), `LAB`, `DeltaE` and `FMD_<Material>`.")
+
+        if st.session_state.excel_data:
+            st.download_button(
+                label="📄 Download Legacy Combined Excel File (spectra only)",
+                data=st.session_state.excel_data,
+                file_name=f"{final_filename}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="secondary",
+                width="stretch"
+            )

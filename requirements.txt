@@ -4,3 +4,4 @@ numpy
 pytesseract
 openpyxl
 opencv-python-headless
+requests
