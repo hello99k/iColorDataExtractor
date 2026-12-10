@@ -70,6 +70,7 @@ BUILTIN_CAS_NAMES = {
     "1344-37-2": "C.I. Pigment Yellow 34",
     "12656-85-8": "C.I. Pigment Red 104",
     "7429-90-5": "Aluminium",
+    "14059-33-7": "Bismuth vanadate (C.I. Pigment Yellow 184)",
     # --- organic pigments ---
     "147-14-8": "Copper phthalocyanine (C.I. Pigment Blue 15)",
     "1328-53-6": "C.I. Pigment Green 7",
@@ -86,12 +87,17 @@ BUILTIN_CAS_NAMES = {
     "30125-47-4": "C.I. Pigment Yellow 138",
     "36888-99-0": "C.I. Pigment Yellow 139",
     "31837-42-0": "C.I. Pigment Yellow 151",
+    "42844-93-9": "Nickel benzimidazolone azomethine complex (C.I. Pigment Orange 68)",
+    "3089-17-6": "2,9-Dichloroquinacridone (C.I. Pigment Red 202)",
+    "56279-27-7": "C.I. Pigment Yellow 192",
+    "346709-25-9": "Pyrimido[5,4-g]pteridine-tetramine tosylate, base-hydrolyzed (pteridine yellow)",
     # --- solvent dyes ---
     "81-48-1": "C.I. Solvent Violet 13",
     "128-80-3": "C.I. Solvent Green 3",
     "81-39-0": "C.I. Solvent Red 52",
     "82-38-2": "C.I. Solvent Red 111",
     "20749-68-2": "C.I. Solvent Red 135",
+    "2744-50-5": "Diisobutyl perylenedicarboxylate (C.I. Solvent Green 5)",
     # --- waxes, lubricants, stabilisers, brighteners ---
     "8002-53-7": "Montan wax",
     "110-30-5": "N,N'-Ethylenebis(stearamide)",
@@ -103,12 +109,17 @@ BUILTIN_CAS_NAMES = {
     "23128-74-7": "N,N'-Hexane-1,6-diylbis(3-(3,5-di-tert-butyl-4-hydroxyphenylpropionamide))",
     "31570-04-4": "Tris(2,4-di-tert-butylphenyl) phosphite",
     "7128-64-5": "2,5-Thiophenediylbis(5-tert-butyl-1,3-benzoxazole)",
+    "42774-15-2": "N,N'-Bis(2,2,6,6-tetramethyl-4-piperidyl)isophthalamide (HALS)",
+    "202483-55-4": "Polymeric HALS (Hostavin N30 type)",
+    "119345-01-6": "Phosphonite antioxidant (P-EPQ type)",
+    "23949-66-8": "2-Ethoxy-2'-ethyloxanilide (UV absorber)",
     # --- common base polymers ---
     "9002-88-4": "Polyethylene",
     "9003-07-0": "Polypropylene",
     "9003-53-6": "Polystyrene",
     "25038-54-4": "Polyamide 6",
     "32131-17-2": "Polyamide 66",
+    "25038-74-8": "Polyamide 12",
 }
 
 _CAS_RE = re.compile(r'^(\d{2,7})-(\d{2})-(\d)$')
