@@ -692,8 +692,9 @@ def test_fmd_image_sheet():
     wb.remove(wb.active)
     warnings = ex.add_fmd_image_sheet(wb, data, 'FMD_XE', supplier='GARMIN',
                                       source_name=os.path.basename(FMD_IMAGE), online_cas=False)
-    # only the names missing from the offline table are reported; no OCR doubts
-    assert len(warnings) == 1 and 'no name found' in warnings[0], warnings
+    # no OCR doubts; the only possible warning is a name missing from the offline table (there are none
+    # for this picture since the table gained PY192 / Solvent Green 5 / the HALS additives)
+    assert all('no name found' in w for w in warnings), warnings
     ws = wb['FMD_XE']
     assert (ws['A1'].value, ws['B1'].value) == ('Description', FMD_IMAGE_PRODUCT)
     assert not any(c.value == 'Manufacturer' for row in ws.iter_rows(max_row=3) for c in row)
@@ -793,7 +794,10 @@ def test_fmd_build_duplicate_materials():
              for p in [old, FMD_IMAGE] + [os.path.join(FMD_DIR, f) for f in GARMIN_XLSX]]
     res = ex.build_color_workbooks(files, online_cas=False)
     assert res.colors['OliveDrab'].fmd_sheets == ['FMD_XE', 'FMD_XE_GARMIN']
-    assert res.colors['DuskBlue'].fmd_sheets == ['FMD_GVX']
+    # this 'DuskBlue GVX' fixture declares GRIVORY GV XE 11107: left out with an error
+    assert res.colors['DuskBlue'].fmd_sheets == [] and 'DuskBlue' not in res.workbooks
+    assert res.errors == ["DuskBlue GVX GARMIN_FMD.xlsx is labelled GVX but declares GRIVORY GV XE 11107 NAT. "
+                          "Check the file and re-upload."]
     assert res.colors['MineralWhite'].fmd_sheets == ['FMD_XE']
     for color, data in res.workbooks.items():
         for sheet in openpyxl.load_workbook(io.BytesIO(data)).sheetnames:
@@ -803,4 +807,4 @@ def test_fmd_build_duplicate_materials():
     assert not warns, warns
     assert set(colors['OliveDrab'].fmd) == {'XE', 'XE_GARMIN'}
     assert 'Manufacturer' not in colors['OliveDrab'].fmd['XE_GARMIN'].meta
-    assert set(colors['DuskBlue'].fmd) == {'GVX'} and set(colors['MineralWhite'].fmd) == {'XE'}
+    assert 'DuskBlue' not in colors and set(colors['MineralWhite'].fmd) == {'XE'}

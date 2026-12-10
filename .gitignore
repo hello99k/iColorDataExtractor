@@ -1,2 +1,4 @@
 __pycache__/
 .pytest_cache/
+# Knockout is a commercial font: keep local copies out of git (the app falls back to Oswald)
+assets/fonts/Knockout-*.ttf

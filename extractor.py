@@ -11,7 +11,14 @@ Main entry points
 - ``extract_data_from_image(...)``     -> WL / %R table from a material screenshot
 - ``extract_overview(image_bytes)``    -> LAB table + DeltaE trials from an Overview page
 - ``merge_overview_pages(pages)``      -> merged / de-duplicated trials + LAB
+- ``scan_upload`` / ``plan_queue``     -> upload screening; files found by content (FMDs, misnamed
+                                         screenshots) and the names they are used under
 - ``build_color_workbooks(files, ...)``-> one .xlsx per color (+ legacy combined workbook)
+
+iColor job files ('<Color>.jb5', read by jb5.py) are the default source of the spectra; screenshots
+are read only for samples the job lacks. LAB / ΔE / MI stay with the Overview screenshots; values
+recomputed from the job fill what the Overview lacks and cross-check what it shows
+(``job_spectral_columns``, ``reconcile_with_job``).
 """
 
 from __future__ import annotations
@@ -30,6 +37,8 @@ import cv2
 import numpy as np
 import pandas as pd
 import pytesseract
+
+import jb5 as jb5mod
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -84,6 +93,69 @@ _OVERVIEW_RE = re.compile(r'^overview(?:[\s_\-#]*\(?(\d+)\)?)?$', re.IGNORECASE)
 def _stem(filename):
     base = os.path.basename(filename)
     return base.rsplit('.', 1)[0] if '.' in base else base
+
+
+def _color_key(color):
+    """'Sky Blue' / 'skyblue' / 'Sky_Blue' -> 'skyblue' (color names compare case- and space-insensitively)."""
+    return re.sub(r'[\s_\-]+', '', color).lower()
+
+
+def _osa_distance(a, b):
+    """Edit distance counting an adjacent transposition as one edit ('prup' -> 'purp' is 1)."""
+    d = [[i + j if i * j == 0 else 0 for j in range(len(b) + 1)] for i in range(len(a) + 1)]
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] != b[j - 1]))
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[-1][-1]
+
+
+def is_color_typo(a, b):
+    """'PrupleMauve' vs 'PurpleMauve': one edit (a swap counts as one) for names of 5+ letters, two
+    for 8+. Names that differ in their digits ('RoseMauveT2') or are equal are not typos, and
+    short names need an exact match ('Melon' / 'Lemon' are two colors)."""
+    ka, kb = _color_key(a), _color_key(b)
+    if ka == kb or re.sub(r'\D', '', ka) != re.sub(r'\D', '', kb):
+        return False
+    n = min(len(ka), len(kb))
+    d = _osa_distance(ka, kb)
+    return (d == 1 and n >= 5) or (d == 2 and n >= 8)
+
+
+def match_color_name(name, known):
+    """
+    The batch color (one of `known`) that a file name or sample name refers to. Returns
+    (color, how) or (None, None); `how` is
+
+        'exact'   'sky blue', 'SKYBLUE' -> SkyBlue (case, spaces, '_' and '-' ignored)
+        'prefix'  'DuskBlue_Study', 'DuskBlue_GVX_R3_T2' -> DuskBlue (longest color it starts with)
+        'typo'    'PrupleMauve' -> PurpleMauve (see `is_color_typo`)
+    """
+    key = _color_key(name)
+    by_key = {}
+    for c in known:
+        by_key.setdefault(_color_key(c), c)
+    if key in by_key:
+        return by_key[key], 'exact'
+    pre = [k for k in by_key if len(k) >= 3 and key.startswith(k)]
+    if pre:
+        return by_key[max(pre, key=len)], 'prefix'
+    typos = [c for k, c in by_key.items() if is_color_typo(key, k)]
+    if len(typos) == 1:
+        return typos[0], 'typo'
+    return None, None
+
+
+def _after_color(text, color):
+    """Rest of `text` after its leading `color` (matched as in `_color_key`): 'DuskBlue_GVX_R3_T2'
+    -> 'GVX R3 T2'."""
+    n, i = len(_color_key(color)), 0
+    while n and i < len(text):
+        if not re.match(r'[\s_\-]', text[i]):
+            n -= 1
+        i += 1
+    return re.sub(r'[\s_]+', ' ', text[i:]).strip(' -')
 
 
 def split_color_material(filename):
@@ -194,7 +266,9 @@ def fmd_sheet_title(material, supplier='', taken=()):
 
 
 def classify_file(filename):
-    """Returns 'overview', 'fmd', 'material' or None for a queued filename."""
+    """Returns 'overview', 'fmd', 'material', 'jb5' (an iColor job file) or None for a queued filename."""
+    if jb5mod.is_jb5_filename(filename):
+        return 'jb5'
     if is_fmd_filename(filename):
         return 'fmd'
     if not filename.lower().endswith(IMAGE_EXTS):
@@ -206,12 +280,19 @@ def classify_file(filename):
     return None
 
 
-def group_files_by_color(names):
+def group_files_by_color(names, typos=None):
     """
-    Groups queued filenames per color.
+    Groups queued filenames per color. Typo'd color names are filed under the color they nearly
+    match (`is_color_typo`, the one with more files); pass a list as `typos` to collect
+    (file, typed color, color) for each such file.
 
     Returns ``OrderedDict[color] -> {'materials': {name: material}, 'overviews': {name: page},
-    'fmd': {name: material}, 'fmd_suppliers': {name: supplier}}``.
+    'fmd': {name: material}, 'fmd_suppliers': {name: supplier}, 'jb5': {name: ''}}``.
+
+    A job file '<Color>.jb5' goes to the color its name gives (`match_color_name`: exact, prefix as
+    in 'DuskBlue_Study.jb5', or a typo as in 'PrupleMauve.jb5', reported in `typos`). A job whose
+    name matches no other file's color forms its own color here; `plan_queue` then files it by
+    its samples' names.
 
     FMD names follow `fmd_filename_parts`. When that finds no ALL-CAPS supplier but the FMD's
     material is '<known material> <Word>' for a screenshot material of the same color (e.g.
@@ -221,6 +302,9 @@ def group_files_by_color(names):
     suffix (e.g. 'RoseMauveT2 GVX GT11005.png' next to 'RoseMauve Overview 1.png')
     are filed under that color with the suffix kept in the material name
     ('T2 GVX GT11005') instead of creating a separate 'RoseMauveT2' color.
+
+    FMD colors take the batch's spelling, ignoring case and spaces: 'skyblue_FMD.xlsx' and
+    'sky blue XE_FMD.xlsx' go to 'SkyBlue' when screenshots name that color.
     """
     infos = []
     suppliers = {}
@@ -234,11 +318,42 @@ def group_files_by_color(names):
                 continue
             infos.append((n, kind, color, material))
             suppliers[n] = supplier
+        elif kind == 'jb5':
+            infos.append((n, kind, _stem(n).strip(), ''))
         else:
             color, material = split_color_material(n)
             infos.append((n, kind, color, material))
 
-    anchored = {c for (_, k, c, _) in infos if k in ('overview', 'fmd')}
+    # a color name one letter off a color with more files is a typo of it ('PrupleMauve')
+    counts = Counter(c for (_, _, c, _) in infos)
+    typo_of = {}
+    for c in counts:
+        near = [k for k in counts if counts[k] > counts[c] and is_color_typo(c, k)]
+        if len(near) == 1:
+            typo_of[c] = near[0]
+    if typo_of:
+        if typos is not None:
+            typos.extend((n, c, typo_of[c]) for (n, _, c, _) in infos if c in typo_of)
+        infos = [(n, k, typo_of.get(c, c), m) for (n, k, c, m) in infos]
+
+    spelled = {}
+    for kind_is_fmd in (False, True):
+        for (_, k, c, _) in infos:
+            if (k == 'fmd') == kind_is_fmd:
+                spelled.setdefault(_color_key(c), c)
+
+    def respell(color, material):
+        words = [color] + material.split()
+        for i in range(len(words), 0, -1):
+            hit = spelled.get(_color_key(''.join(words[:i])))
+            if hit:
+                rest = ' '.join(words[i:])
+                return hit, ('Band' if rest.lower() == 'band' else rest)
+        return color, material
+
+    infos = [(n, k, *respell(c, m)) if k == 'fmd' else (n, k, c, m) for (n, k, c, m) in infos]
+
+    anchored = {c for (_, k, c, _) in infos if k in ('overview', 'fmd', 'jb5')}
     known = {c for (_, _, c, _) in infos}
 
     def resolve(color, material):
@@ -258,9 +373,12 @@ def group_files_by_color(names):
     for (n, kind, color, material) in infos:
         if kind == 'material':
             color, material = resolve(color, material)
-        g = groups.setdefault(color, {'materials': {}, 'overviews': {}, 'fmd': {}, 'fmd_suppliers': {}})
+        g = groups.setdefault(color, {'materials': {}, 'overviews': {}, 'fmd': {}, 'fmd_suppliers': {},
+                                      'jb5': {}})
         if kind == 'overview':
             g['overviews'][n] = overview_page_number(n)
+        elif kind == 'jb5':
+            g['jb5'][n] = ''
         elif kind == 'fmd':
             g['fmd'][n] = material
             g['fmd_suppliers'][n] = suppliers.get(n, '')
@@ -274,7 +392,22 @@ def group_files_by_color(names):
             head, _, last = material.rpartition(' ')
             if not g['fmd_suppliers'][n] and head and head.lower() in known and last.isalpha():
                 g['fmd'][n], g['fmd_suppliers'][n] = known[head.lower()], last
+
+    # a job file whose name is not exactly a color of the other files: prefix / typo match
+    others = [c for c, g in groups.items() if _has_files(g)]
+    for c in [c for c, g in groups.items() if c not in others]:
+        hit, how = match_color_name(c, others)
+        if hit:
+            moved = groups.pop(c)['jb5']
+            groups[hit]['jb5'].update(moved)
+            if how == 'typo' and typos is not None:
+                typos.extend((n, c, hit) for n in moved)
     return groups
+
+
+def _has_files(g):
+    """A color group with screenshots or FMDs (not only a job file)."""
+    return bool(g['materials'] or g['overviews'] or g['fmd'])
 
 
 # ---------------------------------------------------------------------------
@@ -1945,18 +2078,23 @@ def _norm_header(v):
     return re.sub(r'\s+', '', str(v)).upper() if v is not None else ''
 
 
+def _cas_header_in(rows):
+    """(row, col), 1-based, of the 'CAS #' header among value rows, or None."""
+    fallback = None
+    for r, row in enumerate(rows, start=1):
+        for c, v in enumerate(row, start=1):
+            h = _norm_header(v)
+            if h in ('CAS#', 'CASNO', 'CASNO.', 'CASNUMBER', 'CAS-NO', 'CASRN'):
+                return r, c
+            if fallback is None and isinstance(v, str) and 'NAME' not in h \
+                    and re.search(r'(?i)(?:^|[^a-z])CAS(?![a-z])', v):
+                fallback = (r, c)                # 'CAS number', 'CAS No', 'No. CAS', ...'
+    return fallback
+
+
 def _find_cas_header(ws, max_rows=40):
     """Returns (row, col) of the 'CAS #' header cell, or None."""
-    fallback = None
-    for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row, max_rows)):
-        for c in row:
-            h = _norm_header(c.value)
-            if h in ('CAS#', 'CASNO', 'CASNO.', 'CASNUMBER', 'CAS-NO', 'CASRN'):
-                return c.row, c.column
-            if fallback is None and isinstance(c.value, str) and 'NAME' not in h \
-                    and re.search(r'(?i)(?:^|[^a-z])CAS(?![a-z])', c.value):
-                fallback = (c.row, c.column)     # 'CAS number', 'CAS No', 'No. CAS', ...'
-    return fallback
+    return _cas_header_in(ws.iter_rows(min_row=1, max_row=min(ws.max_row or 0, max_rows), values_only=True))
 
 
 def _shift_col(col, at_col, delta):
@@ -2178,6 +2316,12 @@ _CAS_DIGIT_SWAPS = {
     '6': '508', '7': '12', '8': '3069', '9': '80',
 }
 _PCT_RE = re.compile(r'^[<>≤≥~]?\d+(?:[.,]\d+)?(?:-\d+(?:[.,]\d+)?)?(?: ?%)?$')
+# Avient product codes 'AC12425033-ZN'. A selection edge or text caret can split them or turn the
+# dash into 'L' / '{' ('AC 12425033LZN'); see also `_fmd_carets`. A soft fix: the shape only.
+_PRODUCT_CODE_RE = re.compile(r'\b([A-Z]{2}) ?(\d{8}) ?[-|lIL{\[]{1,2} ?([A-Z]{2})\b')
+_PRODUCT_SHAPE_RE = re.compile(r'\b[A-Z]{2}\d{8}-[A-Z]{2}\b')
+_PCT_DIGITS = str.maketrans({'O': '0', 'o': '0', 'Q': '0', 'I': '1', 'l': '1', '|': '1', ']': '1', '}': '1',
+                             'J': '1'})
 _TEXT_OK = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ()-.,/&%+:;#'<>")
 
 
@@ -2202,13 +2346,77 @@ def _fmd_ink_cut(gray):
     return 200
 
 
-def _fmd_clean(img, cut):
-    """Grayscale with the watermark (light grey or coloured) and background painted white."""
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    out = gray.copy()
-    out[out > cut] = 255
+def _fmd_flatten(img):
+    """
+    (grey, coloured) for an FMD picture with its background flattened to white. Screenshots are
+    hand-made, so cells may sit on a text selection (blue, grey, yellow), shading or a light
+    watermark: each pixel is divided by the local background (median over 25 px, wider than any
+    stroke), which turns those white and keeps dark ink dark. Areas whose background is darker than
+    their text (a dark-mode selection) are inverted first. `coloured` marks saturated ink on a
+    plain background (stamps), which is not text.
+    """
+    gray = _fmd_uninvert(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+    bg = cv2.medianBlur(gray, 25)
+    flat = np.clip(gray.astype(np.float32) * 255.0 / np.maximum(bg, 1), 0, 255).astype(np.uint8)
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    out[(hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 100)] = 255     # coloured stamps; text is black
+    sat_bg = cv2.medianBlur(hsv[:, :, 1], 25)
+    coloured = (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 100) & (sat_bg < 40)
+    return flat, coloured
+
+
+def _fmd_uninvert(gray):
+    """Inverts dark bands with light text (a dark-mode selection): wide dark blobs whose rim is
+    dark. Thin rules are dropped first (so a band touching one stays a band) and closing fills
+    the band's text holes. Black ink closed into a blob is not a band: under 60 % of its box is dark."""
+    dark = (gray < 110).astype(np.uint8)
+
+    def opened(img, k):
+        return cv2.morphologyEx(img, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, k))
+    rules = (opened(dark, (40, 1)) & (1 - opened(dark, (1, 7)))) | (opened(dark, (1, 40)) & (1 - opened(dark, (7, 1))))
+    blobs = cv2.morphologyEx(dark & (1 - rules), cv2.MORPH_CLOSE,
+                             cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(blobs, connectivity=4)
+    out = gray
+    for x, y, w, h, a in stats[1:]:
+        if h < 8 or w < h or a < 0.5 * w * h:
+            continue
+        box = gray[y:y + h, x:x + w]
+        rim = np.concatenate([box[:2].ravel(), box[-2:].ravel(), box[:, :2].ravel(), box[:, -2:].ravel()])
+        if float(np.median(rim)) < 110 and float((box < 110).mean()) >= 0.6:   # mostly dark: not ink
+            out = out.copy() if out is gray else out
+            out[y:y + h, x:x + w] = 255 - box
+    return out
+
+
+def _fmd_clean(flat, coloured, cut):
+    """Flattened grey with everything lighter than the ink cut, and coloured stamps, painted white."""
+    out = flat.copy()
+    out[out > cut] = 255
+    out[coloured] = 255
+    return out
+
+
+def _fmd_carets(clean):
+    """Mask of text carets and stray UI strokes: 1-3 px wide vertical runs clearly taller than the
+    capitals (>= 1.2x the 80th-percentile glyph height) with no glyph stroke alongside. A caret at
+    the end of a selection otherwise reads as 'l' / 'L' / '{' ('AC12425033LZN')."""
+    ink = (clean < 128).astype(np.uint8)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    hs = [h for x, y, w, h, a in stats[1:] if h >= 4 and a >= 6]
+    if not hs:
+        return np.zeros_like(ink, dtype=bool)
+    L = int(math.ceil(1.2 * float(np.percentile(hs, 80))))
+    runs = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, L)))
+    out = np.zeros_like(ink, dtype=bool)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(runs, connectivity=8)
+    H, W = ink.shape
+    for i, (x, y, w, h, a) in enumerate(stats[1:], start=1):
+        if w > 3 or h < L:
+            continue
+        side = np.concatenate([ink[y:y + h, max(0, x - 3):x], ink[y:y + h, x + w:min(W, x + w + 3)]], axis=1)
+        if side.size and float(side.max(axis=1).mean()) >= 0.5:
+            continue                                         # a stroke alongside: part of a glyph
+        out[lab == i] = True
     return out
 
 
@@ -2226,15 +2434,18 @@ def _rule_positions(mask, axis, min_len):
 def _fmd_layout(img):
     """Finds the table grid. Returns dict(cut, clean, line_mask, cols=[(x0, x1)], header=(y0, y1),
     rows=[(y0, y1)], row_h) or None."""
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    cut = _fmd_ink_cut(gray)
-    clean = _fmd_clean(img, cut)
+    flat, coloured = _fmd_flatten(img)
+    cut = _fmd_ink_cut(flat)
+    clean = _fmd_clean(flat, coloured, cut)
     H, W = clean.shape
     dark = (clean < 160).astype(np.uint8) * 255
     vx, vlines = _rule_positions(dark, 0, max(40, H // 4))
     hy, hlines = _rule_positions(dark, 1, max(80, W // 4))
-    line_mask = (vlines > 0) | (hlines > 0)
+    # rules plus a pixel either side (anti-aliasing, JPEG ringing that would join text rows)
+    line_mask = cv2.dilate(((vlines > 0) | (hlines > 0)).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     noline = clean.copy()
+    noline[line_mask] = 255
+    line_mask |= _fmd_carets(noline)                         # erased with the rules
     noline[line_mask] = 255
 
     y_lo, y_hi = (hy[0], hy[-1]) if len(hy) >= 2 else (0, H)
@@ -2277,7 +2488,7 @@ def _fmd_layout(img):
     if len(cols) < 2:
         return None
     return dict(cut=cut, clean=clean, noline=noline, line_mask=line_mask, cols=cols,
-                header=header, rows=body, row_h=row_h)
+                header=header, rows=body, row_h=row_h, flat=flat, coloured=coloured)
 
 
 def _fmd_cell(lay, img, y0, y1, x0, x1, cut=None):
@@ -2287,7 +2498,7 @@ def _fmd_cell(lay, img, y0, y1, x0, x1, cut=None):
     else:
         key = ('noline', cut)
         if key not in lay:
-            c = _fmd_clean(img, cut)
+            c = _fmd_clean(lay['flat'], lay['coloured'], cut)
             c[lay['line_mask']] = 255
             lay[key] = c
         src = lay[key]
@@ -2387,7 +2598,7 @@ def _read_cas_cell(lay, img, y0, y1, x0, x1, scale):
         reads.append(t)
         core = _cas_core(t)
         if t and (is_na(t) or re.fullmatch(r'(?i)n\s*/\s*a', core)):
-            return re.sub(r'\s+', '', t), None                 # 'n/a' exactly as printed
+            return _na_text(t), None                           # 'n/a' as printed
         cas = normalize_cas(core)
         if cas:
             return cas, None
@@ -2406,24 +2617,48 @@ def _read_cas_cell(lay, img, y0, y1, x0, x1, scale):
     return raw, f"OCR read '{raw}', which is not a valid CAS number; please check"
 
 
+def _fix_pct(t):
+    """'0.1-]' -> '0.1-1', '—<0.1' -> '<0.1', 'O.1-1' -> '0.1-1', '|-2' -> '1-2', '<0. |' -> '<0.1':
+    OCR slips that make a percentage unreadable. Anything that still is not one is unchanged."""
+    if _PCT_RE.match(t):
+        return t
+    t2 = re.sub(r'^[^\d<>≤≥~OoQIl|\]}J]+', '', t)
+    t2 = re.sub(r'(?<=[\d.,<>\-]) (?=\S)|(?<=\S) (?=[\d.,\-])', '', t2)       # '<0. |' -> '<0.|'
+    t2 = re.sub(r'\)$', '1', t2).translate(_PCT_DIGITS)                       # '<0.)' -> '<0.1'
+    return t2 if _PCT_RE.match(t2) else t
+
+
+def _na_text(t):
+    """CAS cell 'n/a' as printed; 'na' / 'n|a' (slash lost or misread) -> 'n/a'."""
+    s = re.sub(r'\s+', '', t)
+    m = re.fullmatch(r'([nN])[|lI1]?([aA])', s)
+    return f"{m.group(1)}/{m.group(2)}" if m else s
+
+
+def _product_ok(t):
+    """Soft product-code check: a long digit run must look like an Avient code ('AC12425033-ZN')."""
+    return not re.search(r'\d{6,}', t) or bool(_PRODUCT_SHAPE_RE.search(t))
+
+
 def _read_text_cell(lay, img, y0, y1, x0, x1, scale, kind):
     """Reads a non-CAS cell as printed. Two reads at different scales that agree (and look
-    plausible) win; otherwise the most common plausible read of four."""
+    plausible) win; otherwise the most common plausible read of four. kind 'product' prefers
+    reads shaped like a product code (`_product_ok`)."""
     crop = _fmd_cell(lay, img, y0, y1, x0, x1)
 
     def plausible(t):
         return bool(_PCT_RE.match(t)) if kind == 'pct' else (bool(t) and _text_score(t) == 0)
 
+    hint = _product_ok if kind == 'product' else (lambda t: True)
     reads = []
     for mult, mode in [(1.0, 'gray'), (1.5, 'gray'), (1.25, 'otsu'), (0.75, 'gray')]:
         t = _fix_spaces(_ocr_text(crop, scale=max(1.0, scale * mult), mode=mode, psm=7))
-        if kind == 'pct' and not _PCT_RE.match(t):
-            t2 = re.sub(r'[\]|lI]$', '1', t)               # '0.1-]' -> '0.1-1'
-            t = t2 if _PCT_RE.match(t2) else t
+        t = _fix_pct(t) if kind == 'pct' else t
         reads.append(t)
-        if len(reads) >= 2 and plausible(t) and reads.count(t) >= 2:
+        if len(reads) >= 2 and plausible(t) and hint(t) and reads.count(t) >= 2:
             return t
     good = [t for t in reads if plausible(t)]
+    good = [t for t in good if hint(t)] or good
     if good:
         return Counter(good).most_common(1)[0][0]       # ties: earliest read
     return min(reads, key=_text_score)
@@ -2462,8 +2697,39 @@ def _fmd_header_texts(lay, img):
     return out
 
 
+def _looks_like_cas(text):
+    """True for a cell that reads as a CAS number (check digit valid, or one look-alike away)."""
+    from cas_lookup import normalize_cas
+    return bool(text) and (normalize_cas(_cas_core(text)) is not None or bool(_cas_candidates(text)))
+
+
+def _fmd_columns(lay, img, header_texts):
+    """(header, cas_col, headerless). A table whose top row has a 'CAS' title is read as usual.
+    A crop without the title row ('ONCOLOR-GREEN ... | PIGMENT | 1345-16-0 | 0.1-1') is
+    recognised by a column of CAS numbers; its top row is then data, and the columns are
+    named from what they hold (Product Name, Chemical Type, CAS #, %(Approx.))."""
+    header = [_canonical_fmd_header(h) for h in header_texts]
+    cas_col = next((i for i, h in enumerate(header) if h == 'CAS #'), None)
+    if cas_col is not None:
+        return header, cas_col, False
+    cas_col = next((j for j, t in enumerate(header_texts) if _looks_like_cas(t)), None)
+    if cas_col is None:
+        return header, None, False
+    names = []
+    text_names = iter(['Product Name', 'Chemical Type'])
+    for j, t in enumerate(header_texts):
+        if j == cas_col:
+            names.append('CAS #')
+        elif _PCT_RE.match(_fix_pct(_fix_spaces(t))) and j > cas_col:
+            names.append('%(Approx.)')
+        else:
+            names.append(next(text_names, f'Column {j + 1}'))
+    return names, cas_col, True
+
+
 def is_valid_fmd_image(image_bytes):
-    """Upload screening for FMD pictures: a table whose header row has a CAS column."""
+    """Upload screening for FMD pictures: a table with a CAS column, recognised by its title
+    ('CAS number') or, for a crop without the title row, by the CAS numbers themselves."""
     try:
         img = _decode(image_bytes)
         if img is None:
@@ -2471,9 +2737,50 @@ def is_valid_fmd_image(image_bytes):
         lay = _fmd_layout(img)
         if lay is None:
             return False
-        return any(_canonical_fmd_header(h) == 'CAS #' for h in _fmd_header_texts(lay, img))
+        return _fmd_columns(lay, img, _fmd_header_texts(lay, img))[1] is not None
     except Exception:
         return False
+
+
+def _fmd_column_texts(lay, img, j, bands, scale, mult):
+    """Reads column `j` over all `bands` in one tesseract call; returns the text per band."""
+    x0, x1 = lay['cols'][j]
+    top = bands[0][0]
+    crop = _fmd_cell(lay, img, top, bands[-1][1], x0, x1)
+    words = _ocr_words(crop, scale=max(1.0, scale * mult), mode='gray', psm=6, x_off=max(0, x0 + 2),
+                       y_off=max(0, top - 4))
+    per = [[] for _ in bands]
+    for w in words:
+        i = min(range(len(bands)), key=lambda k: abs((bands[k][0] + bands[k][1]) / 2.0 - w['yc']))
+        if bands[i][0] - lay['row_h'] <= w['yc'] <= bands[i][1] + lay['row_h']:
+            per[i].append(w)
+    return [_fix_spaces(' '.join(w['text'] for w in sorted(ws, key=lambda w: w['x0']))) for ws in per]
+
+
+def _fmd_column_reads(lay, img, j, bands, scale, kind):
+    """Per band, the cell text when a whole-column read settles it, else None (read the cell)."""
+    from cas_lookup import normalize_cas, is_na
+    a = _fmd_column_texts(lay, img, j, bands, scale, 1.0)
+    if kind == 'cas':
+        out = []
+        for t in a:
+            core = _cas_core(t)
+            if t and (is_na(t) or re.fullmatch(r'(?i)n\s*/\s*a', core)):
+                out.append(_na_text(t))
+            else:
+                out.append(normalize_cas(core))
+        return out
+    b = _fmd_column_texts(lay, img, j, bands, scale, 1.5)
+
+    def fix(t):
+        return _fix_pct(t) if kind == 'pct' else t
+
+    def ok(t):
+        if kind == 'pct':
+            return bool(_PCT_RE.match(t))
+        return bool(t) and _text_score(t) == 0 and (kind != 'product' or _product_ok(t))
+
+    return [fix(x) if fix(x) == fix(y) and ok(fix(x)) else None for x, y in zip(a, b)]
 
 
 def extract_fmd_image(image_bytes):
@@ -2486,33 +2793,53 @@ def extract_fmd_image(image_bytes):
     lay = _fmd_layout(img)
     if lay is None:
         raise ValueError("no table found in the image")
-    header = [_canonical_fmd_header(h) for h in _fmd_header_texts(lay, img)]
+    header, cas_col, headerless = _fmd_columns(lay, img, _fmd_header_texts(lay, img))
     scale = _fmd_scale(lay['row_h'])
-    cas_col = next((i for i, h in enumerate(header) if h == 'CAS #'), None)
     if cas_col is None:
-        raise ValueError("no 'CAS' column found in the table header")
+        raise ValueError("no 'CAS' column found in the table")
     product_col = next((i for i, h in enumerate(header) if 'product' in h.lower()), None)
     pct_cols = {i for i, h in enumerate(header) if '%' in h or 'approx' in h.lower()}
 
     table = FmdImageTable(header=header, rows=[], cas_col=cas_col, product_col=product_col)
-    for (y0, y1) in lay['rows']:
+    bands = ([lay['header']] if headerless else []) + list(lay['rows'])
+    # Fast path: one tesseract call per column (two for text columns); a cell whose read is
+    # check-digit valid (CAS) or the same at both scales (text) is taken, the rest are read
+    # cell by cell.
+    kinds = ['cas' if j == cas_col else 'pct' if j in pct_cols else 'product' if j == product_col else 'text'
+             for j in range(len(lay['cols']))]
+    fast = [_fmd_column_reads(lay, img, j, bands, scale, k) for j, k in enumerate(kinds)]
+    for i, (y0, y1) in enumerate(bands):
         row = []
         for j, (x0, x1) in enumerate(lay['cols']):
             crop = _fmd_cell(lay, img, y0, y1, x0, x1)
             if not _has_ink(crop):
                 row.append('')
                 continue
-            if j == cas_col:
+            text = fast[j][i]
+            if text is not None:
+                pass
+            elif j == cas_col:
                 text, note = _read_cas_cell(lay, img, y0, y1, x0, x1, scale)
                 if note:
                     table.flagged[len(table.rows)] = note
             else:
-                text = _read_text_cell(lay, img, y0, y1, x0, x1, scale, 'pct' if j in pct_cols else 'text')
+                text = _read_text_cell(lay, img, y0, y1, x0, x1, scale, kinds[j])
+                if j == product_col:
+                    text = _PRODUCT_CODE_RE.sub(r'\1\2-\3', text)
             row.append(text)
         if any(row):
             table.rows.append(row)
+    for j in pct_cols:                    # '<0,1' among '<0.1's: a separator misread at low zoom
+        spell = Counter(r[j] for r in table.rows if r[j])
+        for r in table.rows:
+            twins = [v for v in spell if v != r[j] and v.replace(',', '.') == r[j].replace(',', '.')]
+            if twins and spell[twins[0]] > spell[r[j]]:
+                r[j] = twins[0]
     for i, note in table.flagged.items():
         table.warnings.append(f"row {i + 1} CAS: {note}")
+    if headerless:
+        table.warnings.append("the picture has no column titles; columns were named from their contents "
+                              f"({', '.join(header)})")
     return table
 
 
@@ -2595,6 +2922,363 @@ def add_fmd_image_sheet(wb_out, image_bytes, sheet_name, supplier='', source_nam
 
 
 # ---------------------------------------------------------------------------
+# FMD recognition by content, declared base resin
+# ---------------------------------------------------------------------------
+
+# Base resin trade names as a declaration lists them ('GRIVORY GV XE 11107 NAT', 'GRIVORY GVX-5H').
+# Extend when FMDs for other materials (bands, ...) name new ones.
+_RESIN_RE = re.compile(r'(?i)\b(?:GRIVORY|GRILAMID|GRILON|ULTRAMID|ZYTEL|DURETHAN|TECHNYL|AKULON|STANYL|'
+                       r'RILSAN|PEBAX|TROGAMID|LEXAN|MAKROLON|ELASTOLLAN|DESMOPAN|ESTANE|PELLETHANE|'
+                       r'HYTREL|ARNITEL|SILASTIC|ELASTOSIL)\b')
+# Material families recognised in a resin name even when no screenshot names them.
+_RESIN_FAMILIES = ('XE', 'GVX')
+_FAMILY_TOKEN_RE = re.compile(r'^[A-Z]{2,5}$')
+
+
+def _family_tokens(materials):
+    """Short ALL-CAPS material codes in material names: ['R1 T2 GVX', 'XE', 'Ref', 'Band'] -> ['GVX', 'XE']."""
+    out = []
+    for m in materials:
+        for t in re.split(r'[\s_()]+', m or ''):
+            if _FAMILY_TOKEN_RE.match(t) and t not in out:
+                out.append(t)
+    return out
+
+
+def _declaration_rows(data, max_rows=300, max_col=100):
+    """(value rows, CAS header (row, col) or None) of an FMD workbook's declaration sheet: the
+    first sheet whose CAS column (header within the first 60 rows) holds CAS numbers, else the
+    first with a CAS header, else the first sheet."""
+    import openpyxl
+    import warnings as _warnings
+    with _warnings.catch_warnings():
+        _warnings.simplefilter('ignore', UserWarning)      # read-only sheets warn while iterating
+        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        try:
+            first = None
+            for ws in wb.worksheets:
+                rows = list(ws.iter_rows(max_row=max_rows, max_col=max_col, values_only=True))
+                hdr = _cas_header_in(rows[:60])
+                if hdr and _has_cas_values(rows, hdr):
+                    return rows, hdr
+                if first is None or (hdr and first[1] is None):
+                    first = (rows, hdr)
+            return first or ([], None)
+        finally:
+            wb.close()
+
+
+def _has_cas_values(rows, hdr):
+    """True when the column under the CAS header holds at least one valid CAS number."""
+    from cas_lookup import normalize_cas
+    if hdr is None:
+        return False
+    r, c = hdr
+    return any(len(row) >= c and normalize_cas(row[c - 1]) for row in rows[r:r + 200])
+
+
+def is_fmd_workbook(data):
+    """Content check for an FMD .xlsx: a sheet with a CAS column ('CAS #', 'CAS number') holding
+    CAS numbers, like the Garmin 'Homogenous Material' table."""
+    try:
+        return _has_cas_values(*_declaration_rows(data))
+    except Exception:
+        return False
+
+
+def _find_resin(rows):
+    for row in rows:
+        for v in row:
+            if isinstance(v, str) and _RESIN_RE.search(v):
+                return re.sub(r'\s+', ' ', v).strip()
+    return None
+
+
+def fmd_resin(data, name='', table=None):
+    """Base resin an FMD declares ('GRIVORY GV XE 11107 NAT', 'GRIVORY GVX-5H') or None: the first
+    entry naming a known resin trade name (`_RESIN_RE`). Best effort. For a picture pass the
+    `FmdImageTable` when it has been read already; otherwise it is OCR'd."""
+    try:
+        if table is None and str(name).lower().endswith(IMAGE_EXTS):
+            table = extract_fmd_image(data)
+        rows = table.rows if table is not None else _declaration_rows(data)[0]
+    except Exception:
+        return None
+    return _find_resin(rows)
+
+
+def resin_family(resin, materials=()):
+    """Material family of a declared resin: 'GRIVORY GV XE 11107 NAT' -> 'XE', 'GRIVORY GVX-65H
+    NATURAL' -> 'GVX'. Candidates are `_RESIN_FAMILIES` plus the ALL-CAPS codes in `materials`
+    (e.g. the color's screenshot materials). None when nothing matches."""
+    if not resin:
+        return None
+    cands = {t.upper(): t for t in list(_RESIN_FAMILIES) + _family_tokens(materials)}
+    return next((cands[t] for t in re.split(r'[^A-Z0-9]+', resin.upper()) if t in cands), None)
+
+
+def is_leftover(name):
+    """A file whose name places it nowhere: not '<Color> <Material>.png', '<Color> Overview.png',
+    an FMD name or a .jb5 job, e.g. 'sky blue.xlsx', 'rust.png', 'DuskBlue_Study.xlsx',
+    'remeasure.png'. Only these are searched by content."""
+    base = os.path.basename(name)
+    return (not base.startswith('~$') and classify_file(base) is None
+            and base.lower().endswith(IMAGE_EXTS + ('.xlsx',)))
+
+
+def is_fmd_content(name, data):
+    """FMD by content: a workbook with a CAS column of CAS numbers, or a picture of such a table."""
+    low = name.lower()
+    if low.endswith('.xlsx'):
+        return is_fmd_workbook(data)
+    return low.endswith(IMAGE_EXTS) and is_valid_fmd_image(data)
+
+
+def _clean_sample(line):
+    """'MN duskBlue_GVX_R3_T2_rem: v |' -> 'duskBlue_GVX_R3_T2_rem': drops the colour swatch / arrow
+    read as letters around an iColor sample name."""
+    words = [w.strip(":;.,~|'\"°") for w in line.split()]
+    while words and len(words[0]) <= 3 and '_' not in words[0]:
+        words.pop(0)
+    while words and (len(words[-1]) <= 2 or not re.search(r'[A-Za-z0-9]', words[-1])):
+        words.pop()
+    return '_'.join(words)
+
+
+def spectra_sample_name(image_bytes):
+    """Sample name of an iColor spectral screenshot ('DuskBlue_GVX_R3_T2_remeasure'), or None. The
+    sample box above the %R table cuts long names ('DuskBlue_GVX_R3_T2_rem'); the legend line it
+    starts gives the full name."""
+    img = _decode(image_bytes)
+    if img is None:
+        return None
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    H, W = gray.shape
+    shown = _clean_sample(_ocr_text(gray[:int(H * 0.07), :int(W * 0.11)], scale=3, psm=7))
+    if not re.search(r'[A-Za-z]{3}', shown):
+        return None
+    sk = re.sub(r'[^a-z0-9]', '', shown.lower())
+    legend = [_clean_sample(t) for t in _ocr_text(gray[:int(H * 0.6), int(W * 0.9):], scale=3, psm=6).splitlines()]
+    best = None
+    for name in legend:
+        lk = re.sub(r'[^a-z0-9]', '', name.lower())
+        if len(lk) < len(sk) - 1:
+            continue
+        d = _osa_distance(sk, lk[:len(sk)])
+        rank = (d, abs(len(lk) - len(sk)))
+        if d <= max(1, len(sk) // 8) and (best is None or rank < best[0]):
+            best = (rank, name)
+    return best[1] if best else shown
+
+
+def detect_content(name, data, search_fmd=True, search_spectra=False, search_overview=False):
+    """
+    What a leftover file (`is_leftover`) holds, by content: {'kind': 'overview' | 'material' |
+    'fmd', 'label': name read from the content ('' if none)} or None. Overview and spectra
+    checks come first, so FMD OCR never runs on a picture that is a screenshot.
+    """
+    if name.lower().endswith(IMAGE_EXTS):
+        if search_overview and is_valid_overview_image(data):
+            label = ''
+            try:
+                page = extract_overview(data)
+                label = next((t['name'] for t in page.trials if t.get('name')), '') \
+                    or (page.lab or {}).get('standard_name') or ''
+            except Exception:
+                pass
+            return {'kind': 'overview', 'label': label}
+        if search_spectra and is_valid_spectra_image(data):
+            return {'kind': 'material', 'label': spectra_sample_name(data) or ''}
+    if search_fmd and is_fmd_content(name, data):
+        return {'kind': 'fmd', 'label': ''}
+    return None
+
+
+@dataclass
+class QueuePlan:
+    names: OrderedDict = field(default_factory=OrderedDict)   # queued name -> the file's own name
+    fmd_material: dict = field(default_factory=dict)          # queued name -> material (found FMDs)
+    jb5_color: dict = field(default_factory=dict)             # job file -> color named by its samples
+    notes: list = field(default_factory=list)                 # (color or None, message)
+
+    def groups(self, typos=None):
+        """`group_files_by_color` of the planned names, found FMDs filed under their material and
+        job files under the color their samples name."""
+        groups = group_files_by_color(list(self.names), typos)
+        for g in groups.values():
+            for n in g['fmd']:
+                if n in self.fmd_material:
+                    g['fmd'][n], g['fmd_suppliers'][n] = self.fmd_material[n], ''
+        for n, color in self.jb5_color.items():
+            src = next((c for c, g in groups.items() if n in g['jb5']), None)
+            if src is None or src == color or color not in groups:
+                continue
+            groups[color]['jb5'][n] = groups[src]['jb5'].pop(n)
+            if not _has_files(groups[src]) and not groups[src]['jb5']:
+                del groups[src]
+        return groups
+
+
+_FOUND_WHAT = {'fmd': 'an FMD', 'material': 'a spectral graph screenshot', 'overview': 'an overview screenshot'}
+
+
+def plan_queue(files, search_fmd=True, search_spectra=False, search_overview=False, scan=True):
+    """
+    Which queued files ({'name', 'bytes'[, 'detected', 'scanned_for']}) are used, and under
+    which name. Rules:
+
+    - Named files (`classify_file`) are taken as they are, unscreened.
+    - Leftover files (`is_leftover`) are searched by content for the enabled kinds
+      (`detect_content`; a precomputed 'detected' from the upload is reused). A color with a
+      named FMD is not searched for FMDs.
+    - A found file's color comes from the name read from its content, else from its file name
+      (`match_color_name`). An FMD without one goes to the batch's only color lacking an FMD;
+      otherwise found files without a color are reported and not used.
+    - A found spectra screenshot is named '<Color> <sample rest>' and dropped if a named one has
+      the same material; a found overview becomes the color's next 'Overview N' page.
+    - A job file (.jb5) whose name matches no color of the other files goes to the color its
+      samples' names give (`jb5_samples_color`); reading a job is cheap, so this runs always.
+    `scan=False` uses only the precomputed detections (cheap; for the UI).
+    """
+    flags = {'fmd': search_fmd, 'material': search_spectra, 'overview': search_overview}
+    on = {k for k, v in flags.items() if v}
+    seen = OrderedDict()
+    for f in files:
+        seen.setdefault(f['name'], f)                    # identical names: first upload wins
+    plan = QueuePlan()
+    for n in seen:
+        if classify_file(n) is not None:
+            plan.names[n] = n
+    groups = group_files_by_color(list(plan.names))
+    colors = list(groups)
+    with_fmd = {c for c, g in groups.items() if g['fmd']}
+    others = [c for c, g in groups.items() if _has_files(g)]
+    for c, g in groups.items():
+        if _has_files(g):
+            continue
+        for n in g['jb5']:
+            hit = jb5_samples_color(seen[n]['bytes'], others)
+            if hit:
+                plan.jb5_color[n] = hit
+                plan.notes.append((hit, f"{n}: its name gives no color of this batch; its samples are "
+                                        f"named {hit}'s, so it is used for {hit}"))
+    gone = {c for c, g in groups.items() if not _has_files(g) and all(n in plan.jb5_color for n in g['jb5'])}
+    colors = [c for c in colors if c not in gone]
+
+    found = []
+    for n, f in seen.items():
+        if not on or not is_leftover(n):
+            continue
+        if 'detected' in f and (not scan or on <= set(f.get('scanned_for', on))):
+            det = f['detected']
+        elif scan:
+            color = match_color_name(_stem(n), colors)[0]
+            det = detect_content(n, f['bytes'], search_fmd=search_fmd and color not in with_fmd,
+                                 search_spectra=search_spectra, search_overview=search_overview)
+        else:
+            det = None
+        if det and det['kind'] in on:
+            found.append((n, det))
+
+    mats = {c: {frozenset(m.lower().split()) for m in g['materials'].values()} for c, g in groups.items()}
+    pages = {c: set(g['overviews'].values()) for c, g in groups.items()}
+    ov_bytes = {c: {seen[n]['bytes'] for n in g['overviews']} for c, g in groups.items()}
+    fmd_found, colorless = set(), []
+
+    def add(alias, n, color, what):
+        base, ext = alias.rsplit('.', 1)
+        k = 2
+        while alias in plan.names:
+            alias = f"{base} {k}.{ext}" if not base.endswith('_FMD') else f"{base[:-4]} {k}_FMD.{ext}"
+            k += 1
+        plan.names[alias] = n
+        plan.notes.append((color, f"{n}: found {what} by its contents; used as '{alias}'"))
+        return alias
+
+    for n, det in found:
+        kind, label, ext = det['kind'], det.get('label') or '', n.rsplit('.', 1)[1]
+        what = _FOUND_WHAT[kind] + (f" ({label})" if label else '')
+        color, text = None, ''
+        for text in (label, _stem(n)):
+            color = match_color_name(text, colors)[0] if text else None
+            if color:
+                break
+        if color is None:
+            if kind == 'fmd':
+                colorless.append(n)
+            else:
+                plan.notes.append((None, f"{n}: found {what} but couldn't tell which color it belongs to; not used"))
+            continue
+        rest = _after_color(text, color)
+        if kind == 'fmd':
+            if color in with_fmd:
+                plan.notes.append((color, f"{n}: found {what}, but {color} already has a named FMD; not used"))
+                continue
+            words = rest.split()
+            material = rest if words and all(w.isupper() or w.lower() == 'band' for w in words) else ''
+            material = 'Band' if material.lower() == 'band' else material
+            alias = add(f"{color} {material}_FMD.{ext}" if material else f"{color}_FMD.{ext}", n, color, what)
+            plan.fmd_material[alias] = material
+            fmd_found.add(color)
+        elif kind == 'material':
+            material = rest or _stem(n)
+            key = frozenset(material.lower().split())
+            if key in mats.setdefault(color, set()):
+                plan.notes.append((color, f"{n}: found {what}, the same material as a named {color} screenshot; not used"))
+                continue
+            mats[color].add(key)
+            add(f"{color} {material}.{ext}", n, color, what)
+        else:
+            if seen[n]['bytes'] in ov_bytes.get(color, ()):
+                plan.notes.append((color, f"{n}: found {what}, identical to a named {color} overview; not used"))
+                continue
+            page = max(pages.setdefault(color, set()) or {0}) + 1
+            pages[color].add(page)
+            add(f"{color} Overview {page}.{ext}", n, color, what)
+
+    lacking = [c for c in colors if c not in with_fmd and c not in fmd_found]
+    for n in colorless:
+        if len(lacking) == 1:
+            alias = add(f"{lacking[0]}_FMD.{n.rsplit('.', 1)[1]}", n, lacking[0],
+                        f"an FMD (its name doesn't say which color; {lacking[0]} is the only color without one)")
+            plan.fmd_material[alias] = ''
+        else:
+            plan.notes.append((None, f"found an FMD in {n} but couldn't tell which color it belongs to; not used"))
+    return plan
+
+
+def scan_upload(name, data, queued_names=(), search_fmd=True, search_spectra=False, search_overview=False):
+    """
+    Upload screening: the queue entry for a file, or None to screen it out.
+
+    - A name with an 'FMD' token, or an iColor job file (.jb5), is always queued, unscreened; if
+      it cannot be read, `build_color_workbooks` says so in a warning instead of the file
+      vanishing at upload.
+    - Overview / Material screenshots are queued when their tables are found.
+    - A leftover file (`is_leftover`) is searched by content for the enabled kinds and queued
+      with what was found ('detected'), unless nothing was; colors with a named FMD among
+      `queued_names` (the queue plus this upload) are not searched for FMDs.
+    """
+    kind = classify_file(name)
+    if kind in ('fmd', 'jb5'):                 # unreadable ones are reported by the build
+        return {'name': name, 'bytes': data}
+    if kind in ('overview', 'material'):
+        ok = is_valid_overview_image(data) if kind == 'overview' else is_valid_spectra_image(data)
+        return {'name': name, 'bytes': data} if ok else None
+    if not is_leftover(name) or not (search_fmd or search_spectra or search_overview):
+        return None
+    groups = group_files_by_color([n for n in queued_names if classify_file(n) is not None])
+    color = match_color_name(_stem(name), list(groups))[0]
+    has_fmd = color is not None and bool(groups[color]['fmd'])
+    det = detect_content(name, data, search_fmd=search_fmd and not has_fmd,
+                         search_spectra=search_spectra, search_overview=search_overview)
+    if det is None:
+        return None
+    flags = {'fmd': search_fmd, 'material': search_spectra, 'overview': search_overview}
+    return {'name': name, 'bytes': data, 'detected': det, 'scanned_for': [k for k, v in flags.items() if v]}
+
+
+# ---------------------------------------------------------------------------
 # Workbook building
 # ---------------------------------------------------------------------------
 
@@ -2610,7 +3294,13 @@ class ColorResult:
     overview_pages: int = 0
     cut_rows: int = 0
     warnings: list = field(default_factory=list)
+    errors: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
+    sources: dict = field(default_factory=dict)       # where the data came from (`describe_sources`)
+
+    @property
+    def source_text(self):
+        return describe_sources(self.sources) if self.sources else ''
 
 
 @dataclass
@@ -2621,6 +3311,7 @@ class BuildResult:
     processed: int = 0
     skipped: int = 0
     warnings: list = field(default_factory=list)
+    errors: list = field(default_factory=list)                     # problems the user must fix
 
 
 def safe_sheet_name(name, taken=()):
@@ -2692,25 +3383,334 @@ def _material_tokens(materials):
     return toks
 
 
+def fmd_label_conflict(color, file, label, resin, materials):
+    """Error text when an FMD's label and its declared resin family disagree ('Citrine XE
+    GARMIN_FMD.png' declaring GRIVORY GVX-5H), else None. Such an FMD is left out: which one is
+    right is for the user to sort out."""
+    family = resin_family(resin, materials)
+    if not label or not family or family.upper() in label.upper().split():
+        return None
+    fams = _family_tokens(m for m in materials if m.lower() != 'band')
+    measured = f" ({color} was measured on {', '.join(fams)})" if fams else ''
+    return f"{file} is labelled {label} but declares {resin}{measured}. Check the file and re-upload."
+
+
+# ---------------------------------------------------------------------------
+# iColor job files (.jb5): spectra (default source), LAB / ΔE / MI (backup and cross-check)
+# ---------------------------------------------------------------------------
+
+JOB_CHECK_TOL = 0.1      # Overview vs job-file value: a larger difference is reported
+JOB_MATCH_TOL = 0.05     # value match: D65 DE* and the three MIs all this close
+_REF_MATERIALS = ('ref', 'reference', 'standard', 'std')   # the standard's screenshot, by material
+
+
+def read_job(data):
+    """`jb5.read_jb5` that never raises: (job, None), or (None, reason) for an unreadable job or
+    one without samples."""
+    try:
+        job = jb5mod.read_jb5(data)
+    except Exception as e:
+        return None, f"could not read the job file ({e})"
+    if job.standard is None:
+        return None, '; '.join(job.warnings) or 'no measured samples in the job file'
+    return job, None
+
+
+def jb5_samples_color(data, colors):
+    """The color (one of `colors`) that most of a job's sample names start with, or None."""
+    job, _ = read_job(data)
+    if job is None:
+        return None
+    votes = Counter(match_color_name(s.name, colors)[0] for s in [job.standard] + job.trials)
+    votes.pop(None, None)
+    top = votes.most_common(2)
+    if not top or (len(top) > 1 and top[1][1] == top[0][1]):
+        return None
+    return top[0][0]
+
+
+def load_color_job(names, data_of):
+    """
+    One job from a color's .jb5 files: (job or None, warnings, names used). The first readable
+    job gives the standard; later jobs add the trials it lacks (a job measured against another
+    standard is left out: its ΔE values would not compare).
+    """
+    job, warns, used = None, [], []
+    for n in names:
+        j, err = read_job(data_of[n])
+        if j is None:
+            warns.append(f"{n}: {err}; the screenshots are used instead")
+            continue
+        if job is None:
+            job = jb5mod.Jb5Job(standard=j.standard, trials=list(j.trials))
+        elif not np.allclose(j.standard.reflectance, job.standard.reflectance, atol=0.01):
+            warns.append(f"{n}: measured against {j.standard.name}, not {job.standard.name} as {used[0]}; "
+                         f"not used")
+            continue
+        else:
+            have = {t.name for t in job.trials}
+            job.trials += [t for t in j.trials if t.name not in have]
+        used.append(n)
+    return job, warns, used
+
+
+def _sample_material(name, color):
+    """The material a job sample's name gives within `color`: 'DuskBlue_XE_R1_T2' -> 'XE R1 T2',
+    'RoseMauveT2_GVX_GT11005' -> 'T2 GVX GT11005', 'PrupleMauve_Band' -> 'Band'."""
+    head = re.split(r'[\s_]+', name.strip(), maxsplit=1)[0]
+    if match_color_name(name, [color])[0]:
+        rest = _after_color(name, color)
+    elif is_color_typo(head, color):
+        rest = _after_color(name, head)
+    else:
+        rest = re.sub(r'[\s_]+', ' ', name).strip()
+    return 'Band' if rest.lower() == 'band' else rest
+
+
+def _tag_keys(text):
+    """
+    Token sets a sample and a screenshot material are matched by (order, case, '_' and
+    parentheses ignored): (all tokens, tokens without single-letter tags). Single-letter tags are
+    a screenshot's '(A)' / '(R)' and a job name's trailing '_R' / '_A':
+    'R1 T4 (R) XE' -> ({r1, t4, r, xe}, {r1, t4, xe}); 'XE R1 T4 R' -> the same.
+    """
+    inner = ' '.join(re.findall(r'\(([^)]*)\)', text))
+    outer = [x.lower() for x in re.split(r'[\s_()]+', re.sub(r'\([^)]*\)', ' ', text)) if x]
+    tags = [x.lower() for x in re.split(r'[\s_()]+', inner) if x]
+    full = frozenset(outer + tags)
+    loose = [x for x in tags if len(x) > 1]
+    if not tags and len(outer) > 1 and len(outer[-1]) == 1 and outer[-1].isalpha():
+        outer = outer[:-1]
+    return full, frozenset(outer + loose)
+
+
+def job_spectral_columns(color, job, materials):
+    """
+    Where a job's samples go in `color`'s spectral sheet: ([(sample, column, screenshot name or
+    None)], notes). `materials` maps the color's spectral screenshots to their materials.
+
+    - The standard takes the reference screenshot's column: material 'Ref' (or 'Reference',
+      'Standard', 'Std'), else the screenshot whose material is part of the standard's name
+      ('Coloro' for 'Coloro_122-40-14'); 'Housing (Ref)' when there is none.
+    - A trial takes the column of the screenshot with the same tokens (`_tag_keys`: exact first,
+      then without single-letter tags), when that match is unique; else a column named from the
+      sample ('Housing (XE R1 T4 R)').
+    """
+    free = OrderedDict(materials)
+    shot_keys = {n: _tag_keys(m) for n, m in free.items()}
+    ref = next((n for key in _REF_MATERIALS for n, m in free.items() if m.lower() == key), None)
+    if ref:
+        del free[ref]
+    trials = [(t, _sample_material(t.name, color)) for t in job.trials]
+    keys = {t.name: _tag_keys(m) for t, m in trials}
+    shot_of = {}
+    for level in (0, 1):
+        for t, _ in trials:
+            if t.name in shot_of:
+                continue
+            k = keys[t.name][level]
+            hits = [n for n in free if shot_keys[n][level] == k]
+            rivals = [u for u, _ in trials if u.name not in shot_of and u is not t and keys[u.name][level] == k]
+            if len(hits) == 1 and not rivals:
+                shot_of[t.name] = hits[0]
+                del free[hits[0]]
+    if ref is None:
+        std = {x.lower() for x in re.split(r'[\s_]+', job.standard.name) if x}
+        cands = [n for n in free if shot_keys[n][0] <= std]
+        if len(cands) == 1:
+            ref = cands[0]
+            del free[ref]
+
+    taken = {_spectral_column(m).lower() for m in free.values()}       # screenshots still read
+    out, notes = [], []
+
+    def place(sample, column, shot):
+        if column.lower() in taken:
+            column = _spectral_column(re.sub(r'[\s_]+', ' ', sample.name).strip())
+        taken.add(column.lower())
+        out.append((sample, column, shot))
+
+    place(job.standard, _spectral_column(materials[ref]) if ref else 'Housing (Ref)', ref)
+    for t, material in trials:
+        shot = shot_of.get(t.name)
+        place(t, _spectral_column(materials[shot] if shot else material), shot)
+        if not shot:
+            notes.append(f"{t.name}: no screenshot of this sample; spectra from the job file as "
+                         f"'{out[-1][1]}'")
+    return out, notes
+
+
+def job_spectra_frame(sample, start_wl, end_wl, interval):
+    """A job sample's reflectance as the screenshot path gives it: WL / Value rows over the
+    requested range (within the stored 360-780 nm), 2 decimals."""
+    wls = [w for w in range(int(start_wl), int(end_wl) + 1, int(interval))
+           if jb5mod.FULL_WL[0] <= w <= jb5mod.FULL_WL[-1]]
+    return pd.DataFrame({'WL (nm)': wls, 'Value': [round(float(v), 2) for v in sample.at(wls)]})
+
+
+def _value_key(trial):
+    """D65 DE* and MI-(1,2..4) of a trial dict, or None if any is missing."""
+    d65 = trial['rows'].get('D65') or {}
+    vals = [d65.get(c) for c in ['DE*'] + MI_COLS]
+    return None if any(v is None for v in vals) else [float(v) for v in vals]
+
+
+def _match_trials(trials, rec):
+    """Overview trial index -> job sample name: by name (case, spaces and '_' ignored), then by
+    values (the one job sample whose D65 DE* and MIs are all within JOB_MATCH_TOL)."""
+    by_key = {}
+    for n in rec:
+        by_key.setdefault(_color_key(n), n)
+    match = {}
+    for i, t in enumerate(trials):
+        n = by_key.get(_color_key(t['name']))
+        if n and n not in match.values():
+            match[i] = n
+    cands = {}
+    for i, t in enumerate(trials):
+        ov = _value_key(t)
+        if i in match or ov is None:
+            continue
+        cands[i] = [n for n, r in rec.items() if n not in match.values()
+                    and all(abs(a - b) <= JOB_MATCH_TOL + 1e-9 for a, b in zip(ov, _value_key(r)))]
+    for i, hits in cands.items():
+        if len(hits) == 1 and sum(hits[0] in h for h in cands.values()) == 1:
+            match[i] = hits[0]
+    return match
+
+
+def _differs(a, b):
+    return a is not None and b is not None and round(abs(float(a) - float(b)), 2) > JOB_CHECK_TOL
+
+
+def reconcile_with_job(trials, lab, job):
+    """
+    The Overview's trials and LAB checked against, and completed from, the values recomputed
+    from the job (`jb5.trial_rows`, `jb5.lab_table`). Returns (trials, lab, warnings, info).
+
+    - Each Overview trial is matched to a job sample (`_match_trials`) and takes the job's name
+      (the Overview can be stale); its DE* and MIs are cross-checked (> JOB_CHECK_TOL reported)
+      and its missing rows / values are filled from the job.
+    - Job samples the Overview lacks are added; LAB comes from the job when the Overview has none,
+      else its L*, a*, b* are cross-checked.
+    `info`: {'lab': 'job' | None, 'trials_job': added, 'trials_filled': completed, 'renamed': n}.
+    """
+    std = job.standard
+    rec = OrderedDict((s.name, jb5mod.trial_rows(std, s)) for s in job.trials)
+    match = _match_trials(trials, rec)
+    warns, out = [], []
+    info = {'lab': None, 'trials_job': 0, 'trials_filled': 0, 'renamed': 0}
+    for i, t in enumerate(trials):
+        n = match.get(i)
+        if n is None:
+            warns.append(f"trial '{t['name']}' (Overview) is not in the job file; kept as read")
+            out.append(t)
+            continue
+        if t['name'] != n:
+            warns.append(f"Overview names {t['name']}; the job file names it {n}; used {n}")
+            info['renamed'] += 1
+        rows, filled = {}, 0
+        for lbl in ILLUMINANTS:
+            orow, jrow = t['rows'].get(lbl), rec[n]['rows'][lbl]
+            row = dict(orow or {})
+            for c in ['DE*'] + (MI_COLS if lbl == 'D65' else []):
+                if orow is not None and _differs(orow.get(c), jrow.get(c)):
+                    warns.append(f"{n} / {lbl}: {c} is {float(orow[c]):.2f} in the Overview but "
+                                 f"{float(jrow[c]):.2f} recomputed from the job file; check the Overview reading")
+            for c, v in jrow.items():
+                if row.get(c) is None:
+                    row[c] = v
+                    filled += 1
+            rows[lbl] = row
+        t = dict(t, name=n, rows=rows)
+        if filled:
+            t['complete'] = True
+            info['trials_filled'] += 1
+            warns.append(f"{n}: {filled} value(s) missing from the Overview recomputed from the job file")
+        out.append(t)
+    for n, r in rec.items():
+        if n not in match.values():
+            out.append(r)
+            info['trials_job'] += 1
+            warns.append(f"{n}: not in the Overview; ΔE / MI recomputed from the job file")
+
+    jl = jb5mod.lab_table(std)
+    if lab is None:
+        lab, info['lab'] = jl, 'job'
+        warns.append(f"LAB: recomputed from the job file (standard {std.name})")
+    else:
+        for lbl, orow, jrow in zip(LAB_ROW_LABELS, lab['rows'], jl['rows']):
+            for k, c in enumerate(LAB_COLUMNS[:3]):
+                if _differs(orow[k], jrow[k]):
+                    warns.append(f"LAB {lbl} {c} is {float(orow[k]):.2f} in the Overview but {jrow[k]:.2f} "
+                                 f"recomputed from the job file; check the Overview reading")
+        if not lab.get('standard_name'):
+            lab = dict(lab, standard_name=std.name)
+    return out, lab, warns, info
+
+
+def describe_sources(src):
+    """One line on where a color's data came from, e.g. 'Spectra: job file (13), screenshots (0)
+    · LAB/ΔE: overview, 2 trials from the job file'."""
+    if src.get('job'):
+        spectra = f"Spectra: job file ({src['spectra_job']}), screenshots ({src['spectra_shots']})"
+    else:
+        spectra = f"Spectra: screenshots ({src['spectra_shots']})"
+    extras = [x for x in (
+        'LAB' if src.get('lab') == 'job' else '',
+        f"{src['trials_job']} trial{'s' * (src['trials_job'] != 1)}" if src.get('trials_job') else '',
+        f"gaps in {src['trials_filled']} trial{'s' * (src['trials_filled'] != 1)}" if src.get('trials_filled') else '',
+    ) if x]
+    if src.get('overview'):
+        lab = 'LAB/ΔE: overview' + (f", {', '.join(extras)} from the job file" if extras else '')
+    elif extras:
+        lab = 'LAB/ΔE: job file'
+    else:
+        lab = 'LAB/ΔE: none'
+    return f"{spectra} · {lab}"
+
+
 def build_color_workbooks(files, start_wl=360, end_wl=750, interval=10, online_cas=True,
-                          progress=None, cas_lookup_fn=None):
+                          progress=None, cas_lookup_fn=None, search_fmd=True, search_spectra=False,
+                          search_overview=False, on_color=None):
     """
     Processes queued files ({'name': str, 'bytes': bytes}) into one workbook per color.
+    `on_color(color, ColorResult)`, if given, is called as each color's workbook is finished.
 
     Sheet order per workbook: <Color> (spectra), LAB, DeltaE, FMD_<Material>...; empty
     sheets are omitted. Also returns the legacy combined workbook (spectra sheets only).
+
+    Files whose name places them nowhere are searched by content for the enabled kinds
+    (`plan_queue`). Byte-identical FMDs of one color give one sheet. An FMD whose label and
+    declared resin disagree is left out with an error in `result.errors` (`fmd_label_conflict`).
+
+    A color's job file (.jb5) gives the spectra of its samples (`job_spectral_columns`); their
+    screenshots are not read. The Overview stays the source of LAB / ΔE / MI; the job fills what
+    it lacks and cross-checks the rest (`reconcile_with_job`). Each step is reported in the
+    color's warnings and summed up in `ColorResult.sources`.
     """
     import openpyxl
 
     result = BuildResult()
-    by_name = OrderedDict()
+    plan = plan_queue(files, search_fmd=search_fmd, search_spectra=search_spectra,
+                      search_overview=search_overview)
+    data_of = {}
     for f in files:
-        by_name.setdefault(f['name'], f['bytes'])     # identical names: first upload wins
-    groups = group_files_by_color(list(by_name))
-    unclassified = [n for n in by_name if classify_file(n) is None]
-    result.skipped += len(unclassified)
+        data_of.setdefault(f['name'], f['bytes'])
+    by_name = OrderedDict((q, data_of[n]) for q, n in plan.names.items())
+    originals = {q: n for q, n in plan.names.items() if q != n}     # found by content -> file name
+    typos = []
+    groups = plan.groups(typos)
+    result.skipped += len(data_of) - len(set(plan.names.values()))
+    color_notes = {}
+    for color, note in plan.notes:
+        if color in groups:
+            color_notes.setdefault(color, []).append(note)
+        else:
+            result.warnings.append(note)
 
-    total = sum(len(g['materials']) + len(g['overviews']) + len(g['fmd']) for g in groups.values()) or 1
+    total = sum(len(g['materials']) + len(g['overviews']) + len(g['fmd']) + len(g['jb5'])
+                for g in groups.values()) or 1
     done = 0
 
     def tick(label):
@@ -2719,13 +3719,40 @@ def build_color_workbooks(files, start_wl=360, end_wl=750, interval=10, online_c
         if progress:
             progress(done / total, label)
 
+    finished = None
     for color, g in groups.items():
+        if on_color and finished is not None:
+            on_color(finished, result.colors[finished])
+        finished = color
         cr = ColorResult(color=color)
         result.colors[color] = cr
+        cr.warnings.extend(color_notes.get(color, []))
+        cr.warnings.extend(f"{n}: '{typed}' looks like a typo of {c}; grouped under {c}"
+                           for n, typed, c in typos if c == color)
 
-        # --- spectra ---
-        frames = []
+        # --- job file: spectra of its samples ---
+        frames, covered, n_job = [], set(), 0
+        job, job_warns, job_used = load_color_job(list(g['jb5']), by_name)
+        cr.warnings.extend(job_warns)
+        result.processed += len(job_used)
+        result.skipped += len(g['jb5']) - len(job_used)
+        for name in g['jb5']:
+            tick(name)
+        if job is not None:
+            placed, notes = job_spectral_columns(color, job, g['materials'])
+            cr.warnings.extend(notes)
+            n_job = len(placed)
+            for sample, column, shot in placed:
+                frames.append((column, job_spectra_frame(sample, start_wl, end_wl, interval)))
+                if shot:
+                    covered.add(shot)
+
+        # --- spectra screenshots (samples the job file lacks) ---
         for name, material in g['materials'].items():
+            if name in covered:                                      # the job file has it: no OCR
+                result.processed += 1
+                tick(name)
+                continue
             spec_warn = []
             df, ok = extract_data_from_image(by_name[name], start_wl, end_wl, interval, spec_warn)
             cr.warnings.extend(f"{name}: {w}" for w in spec_warn)
@@ -2760,7 +3787,26 @@ def build_color_workbooks(files, start_wl=360, end_wl=750, interval=10, online_c
             if lab is None:
                 issues = [p.lab_issue for p in pages if p.lab_issue]
                 cr.lab_issue = issues[0] if issues else 'LAB table not found'
-                cr.warnings.append(f"LAB missing: {cr.lab_issue}")
+                if job is None:
+                    cr.warnings.append(f"LAB missing: {cr.lab_issue}")
+        n_overview = len(cr.trials)
+        info = {}
+        if job is not None:
+            cr.trials, cr.lab, warns, info = reconcile_with_job(cr.trials, cr.lab, job)
+            if info['lab'] and cr.lab_issue:
+                warns = [f"LAB: the Overview has none ({cr.lab_issue})"] + warns
+            cr.warnings.extend(warns)
+        cr.sources = {
+            'job': job is not None,
+            'spectra_job': n_job,
+            'spectra_shots': len(frames) - n_job,
+            'overview': bool(pages),
+            'lab': 'job' if info.get('lab') else ('overview' if cr.lab else None),
+            'trials_overview': n_overview,
+            'trials_job': info.get('trials_job', 0),
+            'trials_filled': info.get('trials_filled', 0),
+            'renamed': info.get('renamed', 0),
+        }
 
         # --- workbook ---
         wb = openpyxl.Workbook()
@@ -2777,17 +3823,40 @@ def build_color_workbooks(files, start_wl=360, end_wl=750, interval=10, online_c
             ws = wb.create_sheet(safe_sheet_name('DeltaE', wb.sheetnames))
             write_deltae_sheet(ws, cr.trials)
             cr.sheets.append(ws.title)
-        for name, material in g['fmd'].items():
+        housing = _family_tokens(m for m in g['materials'].values() if m.lower() != 'band')
+        seen = {}                                                    # FMD bytes -> file name
+        for name, label in sorted(g['fmd'].items(), key=lambda kv: kv[0] in originals):
             supplier = g.get('fmd_suppliers', {}).get(name, '')
-            title = fmd_sheet_title(material, supplier, wb.sheetnames)
+            source = originals.get(name, name)
+            data = by_name[name]
+            if data in seen:
+                cr.warnings.append(f"{source}: identical to '{seen[data]}'; skipped (no second FMD sheet)")
+                result.skipped += 1
+                tick(name)
+                continue
+            seen[data] = source
             is_image = name.lower().endswith(IMAGE_EXTS)
+            title = None
             try:
+                table = extract_fmd_image(data) if is_image else None
+                resin = fmd_resin(data, name, table=table)
+                error = fmd_label_conflict(color, source, label, resin, g['materials'].values())
+                if error:                                            # left out; the user decides
+                    cr.errors.append(error)
+                    result.errors.append(error)
+                    result.skipped += 1
+                    tick(name)
+                    continue
+                # sheet material: the label, else the declared resin's family, else the color's
+                # only housing material
+                material = label or resin_family(resin, g['materials'].values()) \
+                    or (housing[0] if len(housing) == 1 else '')
+                title = fmd_sheet_title(material, supplier, wb.sheetnames)
                 if is_image:
-                    warns = add_fmd_image_sheet(wb, by_name[name], title, supplier=supplier, source_name=name,
-                                                online_cas=online_cas, cas_lookup_fn=cas_lookup_fn)
+                    warns = add_fmd_image_sheet(wb, data, title, supplier=supplier, source_name=source,
+                                                online_cas=online_cas, cas_lookup_fn=cas_lookup_fn, table=table)
                 else:
-                    warns = add_fmd_sheet(wb, by_name[name], title, online_cas=online_cas,
-                                          cas_lookup_fn=cas_lookup_fn)
+                    warns = add_fmd_sheet(wb, data, title, online_cas=online_cas, cas_lookup_fn=cas_lookup_fn)
                 cr.warnings.extend(warns)
                 cr.fmd_sheets.append(title)
                 cr.sheets.append(title)
@@ -2796,7 +3865,7 @@ def build_color_workbooks(files, start_wl=360, end_wl=750, interval=10, online_c
                 if title in wb.sheetnames:
                     wb.remove(wb[title])
                 what = 'FMD image' if is_image else 'FMD workbook'
-                cr.warnings.append(f"{name}: could not read {what} ({e})")
+                cr.warnings.append(f"{source}: could not read {what} ({e})")
                 result.skipped += 1
             tick(name)
         if wb.sheetnames:
@@ -2805,6 +3874,8 @@ def build_color_workbooks(files, start_wl=360, end_wl=750, interval=10, online_c
             result.workbooks[color] = buf.getvalue()
 
     # --- legacy combined workbook (spectra only) ---
+    if on_color and finished is not None:
+        on_color(finished, result.colors[finished])
     spectra_colors = [c for c, cr in result.colors.items() if cr.spectra is not None]
     if spectra_colors:
         wb = openpyxl.Workbook()
